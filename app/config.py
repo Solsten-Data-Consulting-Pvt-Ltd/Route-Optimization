@@ -34,6 +34,14 @@ GEOCODE_CACHE_SUGGEST_RADIUS_METERS = 150
 # this far apart means the name is not unique, so none is used.
 GEOCODE_CACHE_NAME_MATCH_SPREAD_METERS = 300
 GEOCODE_CACHE_MAX_OBSERVATIONS = 20
+# Back to review (8 Dec 2026, T2/B5): a VERIFIED pin goes back to unverified
+# when this many separate DRS runs since it was verified delivered farther than
+# this radius from it. One far run (a late mark) is never enough. The pin
+# itself is not moved; the entry then expires after the review TTL unless
+# delivery evidence or a person verifies it again.
+GEOCODE_CACHE_REVIEW_RADIUS_METERS = 500
+GEOCODE_CACHE_REVIEW_MIN_RUNS = 2
+GEOCODE_CACHE_REVIEW_TTL_DAYS = 14
 GEOCODE_CACHE_MAX_OBSERVATION_ACCURACY_METERS = 100
 
 # DRS address memo: reuse a pin for same-place consignments within one DRS.
