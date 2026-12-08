@@ -328,6 +328,19 @@ class BorrowedOwnerTests(unittest.TestCase):
         self.assertEqual(self.metadata[-1]["C-A"]["cache_id"], "own")
         self.assertTrue(self.metadata[-1]["C-A"]["owned"])
 
+    def test_existing_own_entry_is_moved_and_its_old_pin_kept_for_undo(self):
+        own = cache_verify.normalize_address(self.TOWER_A_ADDR)
+        self.docs["geocode_cache"]["mine"] = {
+            "address_normalized": own, "address_normalized_variants": [own],
+            "latitude": 12.9100, "longitude": 77.7100, "verified": False,
+        }
+        result = cache_verify.correct("C-A", 12.9050, 77.7050, "admin")
+        self.assertEqual(result["id"], "mine")
+        self.assertFalse(result["previous"]["created"])
+        self.assertEqual(result["previous"]["fields"]["latitude"], 12.9100)
+        self.assertEqual(self.docs["geocode_cache"]["mine"]["latitude"], 12.9050)
+        self.assertEqual(self.docs["geocode_cache"]["towerc"]["latitude"], 12.9000)
+
     def test_a_second_correction_after_owning_is_not_borrowed_again(self):
         cache_verify.correct("C-A", 12.9050, 77.7050, "admin")
         self.routing.update({"geocode_cache_id": "own", "geocode_cache_owned": True})
