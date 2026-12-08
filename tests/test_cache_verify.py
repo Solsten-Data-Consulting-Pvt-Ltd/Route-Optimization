@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from google.cloud import firestore
-from google.cloud.firestore_v1.transforms import ArrayUnion, Increment
+from google.cloud.firestore_v1.transforms import ArrayRemove, ArrayUnion, Increment
 
 from app.services import cache_verify
 
@@ -32,6 +32,8 @@ class _Ref:
         for key, value in fields.items():
             if isinstance(value, ArrayUnion):
                 doc[key] = list(dict.fromkeys((doc.get(key) or []) + list(value.values)))
+            elif isinstance(value, ArrayRemove):
+                doc[key] = [x for x in (doc.get(key) or []) if x not in value.values]
             elif isinstance(value, Increment):
                 doc[key] = (doc.get(key) or 0) + value.value
             elif value is firestore.DELETE_FIELD:
@@ -260,6 +262,105 @@ class RestoreTests(_OwnerFixture):
                                        "fields": {"latitude": 1.0}, "absent": []})
         self.assertFalse(result["restored"])
         self.assertNotIn("gone", self.client._docs["geocode_cache"])
+
+
+class BorrowedOwnerTests(unittest.TestCase):
+    """T6 (B3, B10): a fuzzy-served parcel's correction and evidence belong to
+    its own address, not to the entry that lent it a pin."""
+
+    TOWER_C = "tower c godrej park retreat chikkakkannahalli carmelaram bengaluru karnataka india"
+    TOWER_A_ADDR = "Tower A, Godrej Park Retreat, Chikkakkannahalli, Carmelaram, Bengaluru 562125"
+
+    def setUp(self):
+        self.tower_a = cache_verify.normalize_address(self.TOWER_A_ADDR)
+        self.docs = {"geocode_cache": {"towerc": {
+            "address_normalized": self.TOWER_C,
+            "address_normalized_variants": [self.TOWER_C, self.tower_a],  # fuzzy hit recorded it
+            "latitude": 12.9000, "longitude": 77.7000, "verified": True, "source": "verified",
+        }}}
+        self.client = _Client(self.docs)
+        self.routing = {"drsId": "DRS-7", "geocode_cache_id": "towerc",
+                        "geocode_source": "cache_fuzzy", "pincode": "562125"}
+        self.consignment = {"receiver": {"address": self.TOWER_A_ADDR}}
+        self.metadata = []
+        cache = self.docs["geocode_cache"]
+
+        def save(address, result, lookup_address=None, source="api"):
+            norm = cache_verify.normalize_address(lookup_address or address)
+            cache["own"] = {"address_normalized": norm, "address_normalized_variants": [norm],
+                            "latitude": result["latitude"], "longitude": result["longitude"],
+                            "verified": False, "source": source}
+            return "own"
+
+        for name, kwargs in (
+            ("get_fs_client", {"return_value": self.client}),
+            ("_routing", {"return_value": self.routing}),
+            ("_consignment", {"return_value": self.consignment}),
+            ("invalidate_snapshot", {}),
+            ("verify_cache_group", {}),
+            ("save_to_cache", {"side_effect": save}),
+            ("set_routing_cache_metadata", {"side_effect": self.metadata.append}),
+            ("get_cache_entry", {"side_effect": lambda cid: (cid, dict(cache[cid])) if cid in cache else None}),
+            ("find_cache_entry", {"side_effect": lambda n: next(
+                ((cid, dict(d)) for cid, d in cache.items()
+                 if n in (d.get("address_normalized_variants") or [])), None)}),
+            ("find_merged_keeper", {"side_effect": lambda old: next(
+                ((cid, dict(d)) for cid, d in cache.items()
+                 if old in (d.get("merged_from") or [])), None)}),
+        ):
+            p = patch.object(cache_verify, name, **kwargs)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(cache_verify.drs_memo, "load_entries", return_value={})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_correct_moves_the_parcels_own_entry_not_the_served_one(self):
+        result = cache_verify.correct("C-A", 12.9050, 77.7050, "admin")
+        towerc = self.docs["geocode_cache"]["towerc"]
+        own = self.docs["geocode_cache"]["own"]
+        self.assertEqual((towerc["latitude"], towerc["longitude"]), (12.9000, 77.7000))
+        self.assertNotIn(self.tower_a, towerc["address_normalized_variants"])
+        self.assertEqual(result["id"], "own")
+        self.assertEqual((own["latitude"], own["longitude"]), (12.9050, 77.7050))
+        self.assertTrue(own["verified"])
+        self.assertTrue(result["previous"]["created"])
+        self.assertEqual(self.metadata[-1]["C-A"]["cache_id"], "own")
+        self.assertTrue(self.metadata[-1]["C-A"]["owned"])
+
+    def test_a_second_correction_after_owning_is_not_borrowed_again(self):
+        cache_verify.correct("C-A", 12.9050, 77.7050, "admin")
+        self.routing.update({"geocode_cache_id": "own", "geocode_cache_owned": True})
+        result = cache_verify.correct("C-A", 12.9060, 77.7060, "admin")
+        self.assertEqual(result["id"], "own")
+        self.assertFalse(result["previous"]["created"])
+        self.assertEqual(self.docs["geocode_cache"]["own"]["latitude"], 12.9060)
+
+    def test_far_delivery_adds_no_evidence_to_the_borrowed_entry(self):
+        result = cache_verify.confirm(
+            "C-A", {"latitude": 12.9027, "longitude": 77.7000, "accuracy": 10}, "driver")  # ~300 m
+        self.assertFalse(result["observationAccepted"])
+        self.assertNotIn("observations", self.docs["geocode_cache"]["towerc"])
+
+    def test_near_delivery_is_still_evidence_for_the_borrowed_entry(self):
+        result = cache_verify.confirm(
+            "C-A", {"latitude": 12.9009, "longitude": 77.7000, "accuracy": 10}, "driver")  # ~100 m
+        self.assertTrue(result["observationAccepted"])
+        self.assertEqual(len(self.docs["geocode_cache"]["towerc"]["observations"]), 1)
+
+    def test_exact_served_parcel_is_not_borrowed(self):
+        self.routing["geocode_source"] = "cache_exact"
+        cache_verify.correct("C-A", 12.9050, 77.7050, "admin")
+        self.assertEqual(self.docs["geocode_cache"]["towerc"]["latitude"], 12.9050)
+
+    def test_a_merged_away_id_resolves_to_its_keeper(self):
+        cache = self.docs["geocode_cache"]
+        cache["keeper"] = cache.pop("towerc")
+        cache["keeper"]["merged_from"] = ["towerc"]
+        cache["keeper"]["address_normalized_variants"] = [self.TOWER_C]
+        self.routing["geocode_source"] = "cache_exact"
+        owner = cache_verify._resolve_owner("C-A")
+        self.assertEqual(owner[0], "keeper")
 
 
 class VerifyRulesTests(_OwnerFixture):
