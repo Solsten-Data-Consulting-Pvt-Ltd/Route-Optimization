@@ -82,8 +82,8 @@ from app.config import (
 )
 from app.db.clients import get_fs_client
 from app.services.address_match import (
-    building_name_conflict, door_numbers, is_precise, loose_key, match_key,
-    name_match_words, name_words_in_text,
+    ORG_UNIT_WORDS, building_name_conflict, door_numbers, is_precise, loose_key,
+    match_key, name_match_words, name_words_in_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -408,6 +408,66 @@ def _entry_text(data: dict) -> str:
     return " ".join(str(p) for p in parts if p)
 
 
+def _usable_names(match_names, landmark=None):
+    """Building names worth matching on: 2+ distinctive words, not only the
+    label's landmark words. Each name is returned as its word list."""
+    landmark_words = set(name_match_words(landmark or ""))
+    names = []
+    for name in match_names or []:
+        words = name_match_words(name)
+        if len(words) < 2 or set(words) <= landmark_words:
+            continue
+        names.append(words)
+    return names
+
+
+SAME_BUILDING_RADIUS_METERS = 50
+
+
+def _same_building_nearby(match_names, landmark, geocode_result, requested_pin, normalized):
+    """(doc_id, data) of the ONE verified entry this new spelling belongs to, or None.
+
+    A label that starts with a department or shop name ("INWARD DEPT, Ujjivan
+    Small Finance Bank, BMTC Building ...") matches no entry by text, variant,
+    memo group or place id, so it used to create a new entry each time (B12).
+    It joins a verified entry when:
+      * a building name from the label (2+ distinctive words, not only landmark
+        words) is fully present in the entry's text, as in _name_lookup;
+      * a pincode on both sides agrees;
+      * the entry's pin is within SAME_BUILDING_RADIUS_METERS of the new result;
+      * the two labels don't name different businesses (building_name_conflict,
+        ignoring department words: AU Bank vs Kotak in one building stay apart);
+      * exactly one entry qualifies.
+    """
+    names = _usable_names(match_names, landmark)
+    latitude, longitude = (geocode_result or {}).get("latitude"), (geocode_result or {}).get("longitude")
+    if not names or latitude is None or longitude is None:
+        return None
+    new_key = loose_key(match_key(normalized))
+    hits = []
+    for doc_id, data in _verified_entries():
+        gap = distance_meters(latitude, longitude, data.get("latitude"), data.get("longitude"))
+        if gap is None or gap > SAME_BUILDING_RADIUS_METERS:
+            continue
+        if requested_pin:
+            entry_pins = _label_evidence_pincodes(data)
+            if entry_pins and requested_pin not in entry_pins:
+                continue
+        text = _entry_text(data)
+        if not any(name_words_in_text(words, text) for words in names):
+            continue
+        entry_key = loose_key(match_key(data.get("address_normalized") or ""))
+        if building_name_conflict(new_key, entry_key, ignore=ORG_UNIT_WORDS):
+            continue
+        hits.append((doc_id, data))
+    if len(hits) != 1:
+        if hits:
+            logger.info("Same-building attach skipped: %d entries qualify for '%s'",
+                        len(hits), normalized[:60])
+        return None
+    return hits[0]
+
+
 def _name_lookup(match_names, requested_pin=None, landmark=None):
     """Building-name match against VERIFIED entries, after exact and fuzzy miss.
 
@@ -428,13 +488,7 @@ def _name_lookup(match_names, requested_pin=None, landmark=None):
     Returns (doc_id, data) of the matching entry nearest the matches' centre, or
     None. Never raises on a bad entry.
     """
-    landmark_words = set(name_match_words(landmark or ""))
-    names = []
-    for name in match_names or []:
-        words = name_match_words(name)
-        if len(words) < 2 or set(words) <= landmark_words:
-            continue
-        names.append(words)
+    names = _usable_names(match_names, landmark)
     if not names:
         return None
 
@@ -627,6 +681,8 @@ def save_to_cache(
     lookup_address: Optional[str] = None,
     source: str = "api",
     drs_memo_group: Optional[str] = None,
+    match_names=None,
+    landmark: Optional[str] = None,
 ) -> Optional[str]:
     """Persist a geocode result to the cache.
 
@@ -643,6 +699,10 @@ def save_to_cache(
     reused from another consignment in the same DRS. `drs_memo_group` links
     all address variants that share one DRS-memo pin, so end-of-day
     verification can verify them together (see `verify_cache_group`).
+
+    `match_names`/`landmark` (the label's building names, see
+    address_match_names) let a new spelling of a known building join that
+    building's verified entry instead of creating another (_same_building_nearby).
     """
     key_str = lookup_address if lookup_address else address
     normalized = normalize_address(key_str)
@@ -787,6 +847,27 @@ def save_to_cache(
             "address_normalized_variants": firestore.ArrayUnion([normalized]),
         })
         return existing_id
+
+    # A new spelling of a verified building ("INWARD DEPT, Ujjivan ..." next to
+    # "Operations Department, Ujjivan ..."): add it as a variant of that entry.
+    # The entry's pin and Google details are left as they are.
+    pin_match = PINCODE_RE.search(address or "") or PINCODE_RE.search(key_str or "")
+    same_building = _same_building_nearby(
+        match_names, landmark, geocode_result,
+        pin_match.group(0) if pin_match else None, normalized,
+    )
+    if same_building:
+        building_id, building_data = same_building
+        _collection().document(building_id).update({
+            **group_update,
+            **label_update,
+            **_expiry_fields(building_data),
+            "address_normalized_variants": firestore.ArrayUnion([normalized]),
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        })
+        logger.info("New spelling '%s' joined same-building entry %s", normalized[:60], building_id)
+        invalidate_snapshot()
+        return building_id
 
     # create() (not set()): if another request wrote this same id after the
     # exists() check above, set() would replace that doc wholesale and reset its

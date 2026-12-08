@@ -186,7 +186,20 @@ def name_words_in_text(words, text: str) -> bool:
     return bool(words) and all(_has_similar_word(w, text_words) for w in words)
 
 
-def building_name_conflict(key_a: str, key_b: str) -> bool:
+# Words naming a desk or department INSIDE one organisation ("Inward Dept",
+# "Gold Loan (File)", "South Regional Office"). Two labels that differ only by
+# these are the same business at the same building.
+ORG_UNIT_WORDS = frozenset({
+    "dept", "department", "departments", "inward", "outward", "operations",
+    "operation", "ops", "accounts", "account", "admin", "administration", "hr",
+    "loan", "loans", "gold", "file", "files", "vehicle", "vechile", "finance",
+    "regional", "region", "office", "branch", "division", "section", "desk",
+    "reception", "mailroom", "legal", "compliance", "treasury", "team", "cell",
+    "head", "corporate", "zonal", "store", "stores", "dispatch", "purchase",
+})
+
+
+def building_name_conflict(key_a: str, key_b: str, ignore=frozenset()) -> bool:
     """True when BOTH labels carry building/area name words the other lacks.
 
     Two labels that share a road and city ("... Apartments, Silver County Road,
@@ -195,7 +208,7 @@ def building_name_conflict(key_a: str, key_b: str) -> bool:
     ("Harlur"/"Haralur") still counts as the same word, and extra words on one
     side only (a landmark, a floor) are not a conflict.
     """
-    a, b = _name_words(key_a), _name_words(key_b)
+    a, b = _name_words(key_a) - set(ignore), _name_words(key_b) - set(ignore)
     only_a = [w for w in a if not _has_similar_word(w, b)]
     only_b = [w for w in b if not _has_similar_word(w, a)]
     return bool(only_a and only_b)
