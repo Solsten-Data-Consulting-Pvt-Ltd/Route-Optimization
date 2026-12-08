@@ -5,7 +5,7 @@ name a consignment; we resolve its owner cache entry before recording evidence,
 so spelling variants and same-DRS memo reuse cannot create competing entries.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 
 from google.cloud import firestore
@@ -14,6 +14,9 @@ from app.config import (
     GEOCODE_CACHE_MAX_OBSERVATIONS,
     GEOCODE_CACHE_MAX_OBSERVATION_ACCURACY_METERS,
     GEOCODE_CACHE_MIN_VISITS,
+    GEOCODE_CACHE_REVIEW_MIN_RUNS,
+    GEOCODE_CACHE_REVIEW_RADIUS_METERS,
+    GEOCODE_CACHE_REVIEW_TTL_DAYS,
     GEOCODE_CACHE_SUGGEST_RADIUS_METERS,
     GEOCODE_CACHE_VERIFY_RADIUS_METERS,
 )
@@ -35,7 +38,7 @@ from app.db.geocache import (
     verify_cache_group,
 )
 from app.services.address_match import (
-    building_name_conflict, consignment_match_info, loose_key, match_key,
+    building_name_conflict, consignment_match_info, is_precise, loose_key, match_key,
 )
 
 
@@ -130,6 +133,49 @@ def suggested_pin(entry, observations=None):
     return best
 
 
+def entry_is_precise(entry):
+    """False for an area-only (road-level) entry: one pin can't be right for a
+    whole layout or road, so deliveries never auto-verify it (a person can)."""
+    text = (entry or {}).get("address_normalized") or ""
+    return bool(text) and is_precise(loose_key(match_key(text)))
+
+
+def _as_datetime(value):
+    """A Firestore timestamp, datetime or ISO string as an aware datetime."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+def far_runs_since_verified(entry, observations=None):
+    """Separate DRS runs, since the entry was verified, that delivered farther
+    than GEOCODE_CACHE_REVIEW_RADIUS_METERS from its pin. Without a readable
+    verified_at every run counts; with one, an observation without a time is
+    older evidence and does not."""
+    since = _as_datetime(entry.get("verified_at"))
+    count = 0
+    for observation in _unique_drs_observations(
+        observations if observations is not None else entry.get("observations")
+    ):
+        if since is not None:
+            observed = _as_datetime(observation.get("observed_at"))
+            if observed is None or observed < since:
+                continue
+        distance = distance_meters(
+            entry.get("latitude"), entry.get("longitude"),
+            observation.get("latitude"), observation.get("longitude"),
+        )
+        if distance is not None and distance > GEOCODE_CACHE_REVIEW_RADIUS_METERS:
+            count += 1
+    return count
+
+
 def _drs_id(routing, consignment):
     return str(
         routing.get("drsId") or routing.get("drsNo")
@@ -222,17 +268,35 @@ def confirm(consignment_id, delivery_location, actor):
     accuracy = delivery_location.get("accuracy")
     drs_id = _drs_id(routing, consignment)
     accepted = accuracy is None or accuracy <= GEOCODE_CACHE_MAX_OBSERVATION_ACCURACY_METERS
+    new_observation = None
     if accepted and drs_id and not any(str(item.get("drs_id")) == drs_id for item in observations):
-        observations.append({
+        new_observation = {
             "latitude": float(delivery_location["latitude"]),
             "longitude": float(delivery_location["longitude"]),
             "accuracy": float(accuracy) if accuracy is not None else None,
             "drs_id": drs_id,
             "observed_at": datetime.now(timezone.utc).isoformat(),
-        })
+        }
+        observations.append(new_observation)
     observations = observations[-GEOCODE_CACHE_MAX_OBSERVATIONS:]
     visits = visit_count(entry, observations)
-    verify = visits >= GEOCODE_CACHE_MIN_VISITS
+    was_verified = entry.get("verified") is True
+    # Deliveries verify only a precise (building-level) address; an area-only
+    # one keeps its observation but waits for a person (T2/B5).
+    verify = (not was_verified and visits >= GEOCODE_CACHE_MIN_VISITS
+              and entry_is_precise(entry))
+    # A verified pin goes back to review only after several separate far runs;
+    # one late mark (Shahi Exports, 2.7 km) must not undo a person's pin.
+    unverify = bool(
+        was_verified and new_observation
+        and far_runs_since_verified(entry, observations) >= GEOCODE_CACHE_REVIEW_MIN_RUNS
+    )
+    reconfirmed = bool(
+        was_verified and not unverify and new_observation
+        and _within(entry.get("latitude"), entry.get("longitude"),
+                    new_observation["latitude"], new_observation["longitude"],
+                    GEOCODE_CACHE_VERIFY_RADIUS_METERS)
+    )
     update = {
         "label_pincodes": firestore.ArrayUnion(_pincodes(routing, consignment)),
         "updated_at": firestore.SERVER_TIMESTAMP,
@@ -252,6 +316,22 @@ def confirm(consignment_id, delivery_location, actor):
             "verified_at": firestore.SERVER_TIMESTAMP,
             "source": "verified",
             "expire_at": firestore.DELETE_FIELD,
+            "unverified_reason": firestore.DELETE_FIELD,
+        })
+    elif unverify:
+        # The pin is left where it is; it is just no longer served as known-good.
+        update.update({
+            "verified": False,
+            "unverified_reason": "deliveries_far_from_pin",
+            "unverified_at": firestore.SERVER_TIMESTAMP,
+            "expire_at": datetime.now(timezone.utc) + timedelta(days=GEOCODE_CACHE_REVIEW_TTL_DAYS),
+        })
+    elif reconfirmed:
+        # Keep who verified it, when, and how (source): a person-placed pin
+        # must stay recognisable as one. Count the agreement instead.
+        update.update({
+            "last_confirmed_at": firestore.SERVER_TIMESTAMP,
+            "confirm_count": firestore.Increment(1),
         })
     get_fs_client().collection("geocode_cache").document(cache_id).update(update)
     set_routing_cache_metadata({consignment_id: {"cache_id": cache_id, "person_corrected": False}})
@@ -265,9 +345,10 @@ def confirm(consignment_id, delivery_location, actor):
         "id": cache_id,
         "previous": previous,
         "visitCount": visits,
-        "verified": verify or bool(entry.get("verified")),
+        "verified": verify or (was_verified and not unverify),
         "observationAccepted": accepted and bool(drs_id),
         "suggestedPin": candidate,
+        **({"unverifiedReason": "deliveries_far_from_pin"} if unverify else {}),
     }
 
 

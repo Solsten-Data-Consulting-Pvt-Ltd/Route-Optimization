@@ -4,7 +4,8 @@ import tests  # noqa: F401 - installs environment and offline service stubs
 import unittest
 from unittest.mock import patch
 
-from google.cloud.firestore_v1.transforms import ArrayUnion
+from google.cloud import firestore
+from google.cloud.firestore_v1.transforms import ArrayUnion, Increment
 
 from app.services import cache_verify
 
@@ -31,6 +32,10 @@ class _Ref:
         for key, value in fields.items():
             if isinstance(value, ArrayUnion):
                 doc[key] = list(dict.fromkeys((doc.get(key) or []) + list(value.values)))
+            elif isinstance(value, Increment):
+                doc[key] = (doc.get(key) or 0) + value.value
+            elif value is firestore.DELETE_FIELD:
+                doc.pop(key, None)
             else:
                 doc[key] = value
 
@@ -70,9 +75,10 @@ def observation(drs_id, latitude=12.0, longitude=77.0, accuracy=20):
     }
 
 
-class CacheVerificationTests(unittest.TestCase):
+class _OwnerFixture(unittest.TestCase):
     def setUp(self):
-        self.entry = {"latitude": 12.0, "longitude": 77.0, "verified": False}
+        self.entry = {"latitude": 12.0, "longitude": 77.0, "verified": False,
+                      "address_normalized": "12 main road bengaluru"}
         self.routing = {"drsId": "DRS-1", "pincode": "560001"}
         self.consignment = {"receiver": {"address": "12 Main Road, Bengaluru 560001"}}
         self.client = _Client({"geocode_cache": {"cache-1": self.entry}})
@@ -92,6 +98,8 @@ class CacheVerificationTests(unittest.TestCase):
         self.group.start()
         self.addCleanup(self.group.stop)
 
+
+class CacheVerificationTests(_OwnerFixture):
     def test_one_delivery_within_500_m_verifies(self):
         # ~400 m north of the pin.
         result = cache_verify.confirm("C1", observation("ignored", 12.0036, 77.0), "driver-1")
@@ -164,6 +172,79 @@ class CacheVerificationTests(unittest.TestCase):
         self.assertEqual((self.entry["latitude"], self.entry["longitude"]), (11.0, 76.0))
         self.assertFalse(self.entry["verified"])
         self.assertIn("observations", self.entry)
+
+
+class VerifyRulesTests(_OwnerFixture):
+    """T2 (B5): what a delivery may do to a verdict."""
+
+    def _verified(self, **extra):
+        from datetime import datetime, timezone
+        self.entry.update({
+            "verified": True, "verified_by": "exec-ravi", "source": "exec_corrected",
+            "verified_at": datetime(2026, 12, 1, tzinfo=timezone.utc), **extra,
+        })
+
+    def test_area_only_entry_keeps_the_observation_but_is_not_verified(self):
+        self.entry["address_normalized"] = "valliamma layout bengaluru karnataka india"
+        result = cache_verify.confirm("C1", observation("x", 12.00009, 77.0), "driver")  # ~10 m
+        self.assertFalse(result["verified"])
+        self.assertFalse(self.entry["verified"])
+        self.assertEqual(len(self.entry["observations"]), 1)
+        self.assertTrue(result["observationAccepted"])
+
+    def test_precise_entry_and_delivery_at_300_m_verifies(self):
+        result = cache_verify.confirm("C1", observation("x", 12.0027, 77.0), "driver")  # ~300 m
+        self.assertTrue(result["verified"])
+        self.assertEqual(self.entry["source"], "verified")
+
+    def test_one_far_run_on_a_person_placed_pin_keeps_it_verified_and_its_history(self):
+        self._verified()
+        result = cache_verify.confirm("C1", observation("x", 12.0243, 77.0), "driver")  # ~2.7 km
+        self.assertTrue(result["verified"])
+        self.assertTrue(self.entry["verified"])
+        self.assertEqual(self.entry["source"], "exec_corrected")
+        self.assertEqual(self.entry["verified_by"], "exec-ravi")
+        self.assertNotIn("unverified_reason", self.entry)
+
+    def test_near_delivery_on_verified_entry_counts_instead_of_overwriting(self):
+        self._verified()
+        cache_verify.confirm("C1", observation("x", 12.0001, 77.0), "driver-9")
+        self.assertEqual(self.entry["verified_by"], "exec-ravi")
+        self.assertEqual(self.entry["source"], "exec_corrected")
+        self.assertEqual(self.entry["confirm_count"], 1)
+        self.assertIn("last_confirmed_at", self.entry)
+
+    def test_two_separate_far_runs_send_it_back_to_review_without_moving_the_pin(self):
+        from datetime import datetime, timedelta, timezone
+        self._verified(observations=[{
+            "drs_id": "DRS-0", "latitude": 12.0100, "longitude": 77.0, "accuracy": 10,
+            "observed_at": "2026-12-03T10:00:00+00:00",
+        }])
+        result = cache_verify.confirm("C1", observation("x", 12.0101, 77.0), "driver")  # 2nd run, ~1.1 km
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["unverifiedReason"], "deliveries_far_from_pin")
+        self.assertFalse(self.entry["verified"])
+        self.assertEqual(self.entry["unverified_reason"], "deliveries_far_from_pin")
+        self.assertEqual((self.entry["latitude"], self.entry["longitude"]), (12.0, 77.0))
+        left = self.entry["expire_at"] - datetime.now(timezone.utc)
+        self.assertTrue(timedelta(days=13, hours=23) < left <= timedelta(days=14))
+
+    def test_far_runs_before_the_verification_do_not_count(self):
+        self._verified(observations=[{
+            "drs_id": "DRS-0", "latitude": 12.0100, "longitude": 77.0, "accuracy": 10,
+            "observed_at": "2026-11-20T10:00:00+00:00",   # before verified_at
+        }])
+        result = cache_verify.confirm("C1", observation("x", 12.0101, 77.0), "driver")
+        self.assertTrue(result["verified"])
+        self.assertTrue(self.entry["verified"])
+
+    def test_two_far_parcels_in_the_same_drs_are_one_run(self):
+        self._verified()
+        cache_verify.confirm("C1", observation("x", 12.0101, 77.0), "driver")
+        result = cache_verify.confirm("C2", observation("x", 12.0102, 77.0), "driver")
+        self.assertTrue(result["verified"])
+        self.assertTrue(self.entry["verified"])
+        self.assertEqual(len(self.entry["observations"]), 1)
 
 
 if __name__ == "__main__":
