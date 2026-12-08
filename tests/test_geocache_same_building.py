@@ -100,8 +100,8 @@ class SameBuildingTests(unittest.TestCase):
         sakra = "Sakra Clinic, Bren Mercury, Kaikondrahalli, Sarjapur Road, Bengaluru 560035"
         au_bank = "AU Small Finance Bank, Bren Mercury, Kaikondrahalli, Sarjapur Road, Bengaluru 560035"
         self._verified("kotak", kotak, label_pincodes=["560035"])
-        self.assertNotEqual(self._save(sakra), "kotak")
-        self.assertNotEqual(self._save(au_bank), "kotak")   # "finance" is a unit word, AU is not
+        self.assertNotEqual(self._save(sakra, place_id="PLACE-SAKRA"), "kotak")
+        self.assertNotEqual(self._save(au_bank, place_id="PLACE-AU"), "kotak")   # "finance" is a unit word, AU is not
         self.assertEqual(len(self.col.docs), 3)
 
     def test_two_qualifying_entries_create_a_new_one(self):
