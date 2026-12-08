@@ -444,14 +444,18 @@ def _own_entry_for_borrowed(cache_id, routing, consignment, latitude, longitude)
     """
     address = _consignment_address(routing, consignment)
     _detach_foreign_owner(cache_id, address)
-    created = find_cache_entry(normalize_address(address)) is None
+    # An entry this address already has is used as it is, so the undo
+    # snapshot taken by correct() still holds its pin before the move.
+    existing = find_cache_entry(normalize_address(address))
+    if existing:
+        return existing[0], existing[1], False
     result = {field: None for field in CACHED_RESULT_FIELDS}
     result.update({"latitude": latitude, "longitude": longitude, "pincode": routing.get("pincode")})
     own_id = save_to_cache(address, result, lookup_address=address, source="verified")
     hit = get_cache_entry(own_id) if own_id else None
     if not hit:
         raise LookupError("Could not create a geocode cache entry for this address.")
-    return own_id, hit[1], created
+    return own_id, hit[1], True
 
 
 def correct(consignment_id, latitude, longitude, actor):
