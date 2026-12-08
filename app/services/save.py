@@ -361,7 +361,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
             try:
                 cache_id = _cache_id(save_to_cache(
                     address, geocode_result, lookup_address=lookup_address,
-                    drs_memo_group=group,
+                    drs_memo_group=group, match_names=match_names, landmark=landmark,
                 ))
             except Exception:
                 logger.exception("Geocode cache write failed for '%s'", address[:80])
@@ -376,6 +376,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
             try:
                 cache_id = _cache_id(save_to_cache(
                     address, geocode_result, lookup_address=lookup_address,
+                    match_names=match_names, landmark=landmark,
                 ))
             except Exception:
                 logger.exception("Geocode cache write failed for '%s'", address[:80])
@@ -689,6 +690,10 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                 drs_memo.SOURCE_EXEC_CORRECTED if confirmed.corrected
                 else drs_memo.SOURCE_EXEC_ACCEPTED
             )
+            # Building names on the label, so a new spelling of a known
+            # building joins its cache entry (save_to_cache, B12).
+            confirmed_names = address_match_names(_components_of(receiver), receiver_address)
+            confirmed_landmark = _landmark_of(_components_of(receiver))
             if memo_drs_id:
                 geocode_result, _memo_entry_id = _safe(
                     drs_memo.reconcile, memo_drs_id, match_info, geocode_result,
@@ -713,6 +718,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                         lookup_address=receiver_address or None,
                         source=confirmed_source,
                         drs_memo_group=drs_memo.group_id(memo_drs_id, _memo_entry_id),
+                        match_names=confirmed_names, landmark=confirmed_landmark,
                     ))
             # A human-confirmed pin owns a cache record even outside a DRS.
             # The no-group write is safe and makes later correction/restore
@@ -722,6 +728,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                     save_to_cache, geocode_address_str, geocode_result,
                     lookup_address=receiver_address or None,
                     source=confirmed_source,
+                    match_names=confirmed_names, landmark=confirmed_landmark,
                 ))
             if cache_id and memo_drs_id and _memo_entry_id:
                 _safe(drs_memo.link, memo_drs_id, _memo_entry_id, cache_id=cache_id)
