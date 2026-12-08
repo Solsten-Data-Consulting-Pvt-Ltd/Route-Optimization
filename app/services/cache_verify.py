@@ -18,6 +18,7 @@ from app.config import (
     GEOCODE_CACHE_REVIEW_RADIUS_METERS,
     GEOCODE_CACHE_REVIEW_TTL_DAYS,
     GEOCODE_CACHE_SUGGEST_RADIUS_METERS,
+    GEOCODE_CACHE_UNVERIFIED_TTL_DAYS,
     GEOCODE_CACHE_VERIFY_RADIUS_METERS,
 )
 from app.db import drs_memo
@@ -55,10 +56,55 @@ def _consignment(consignment_id):
     return (snap.to_dict() or {}) if snap.exists else {}
 
 
-def _cache_previous(cache_id, data, *, created=False):
-    # Keep the entire entry so restore can safely replace it and remove values
-    # introduced by an incorrect verdict (observations/suggested pin included).
-    return {"id": cache_id, "created": bool(created), "entry": dict(data or {})}
+# What a confirm/correct verdict can change, and so all an undo restores.
+# Evidence (observations, variants, label_pincodes, hit_count) gathered after
+# the verdict is never rolled back (T5/B4).
+RESTORE_FIELDS = (
+    "latitude", "longitude", "verified", "verified_by", "verified_at", "source",
+    "suggested_pin", "expire_at", "unverified_reason", "unverified_at",
+)
+TIMESTAMP_FIELDS = frozenset({"verified_at", "expire_at", "unverified_at"})
+# `previous` travels through JSON (FastAPI) and 3PL's geocode_flags.cache_before,
+# which would turn a datetime into text, and Firestore TTL ignores a text
+# expire_at. Timestamps are tagged instead. Not "__ts__": Firestore reserves
+# field names matching __.*__, so 3PL could not store it.
+TS_TAG = "$ts"
+
+
+def _encode_value(value):
+    if isinstance(value, datetime):
+        return {TS_TAG: _as_datetime(value).isoformat()}
+    return value
+
+
+def _decode_value(name, value):
+    """A stored value back to what Firestore should hold; `_SKIP` if unusable."""
+    if isinstance(value, dict) and set(value) == {TS_TAG}:
+        parsed = _as_datetime(value[TS_TAG])
+        return parsed if parsed is not None else _SKIP
+    if name in TIMESTAMP_FIELDS and isinstance(value, str):
+        parsed = _as_datetime(value)   # legacy payloads hold ISO text
+        return parsed if parsed is not None else _SKIP
+    return value
+
+
+_SKIP = object()
+
+
+def _cache_previous(cache_id, data, *, created=False, consignment_id=None):
+    """Version 2 undo payload: only the verdict fields, plus which were absent."""
+    data = data or {}
+    fields, absent = {}, []
+    for name in RESTORE_FIELDS:
+        if name in data:
+            fields[name] = _encode_value(data[name])
+        else:
+            absent.append(name)
+    previous = {"id": cache_id, "created": bool(created), "version": 2,
+                "fields": fields, "absent": absent}
+    if consignment_id:
+        previous["consignmentId"] = str(consignment_id)
+    return previous
 
 
 def _normalise_observations(observations):
@@ -69,7 +115,8 @@ def _unique_drs_observations(observations):
     """One delivery point per DRS: multiple parcels on a run are one visit."""
     seen = set()
     unique = []
-    for observation in observations:
+    # An entry with no deliveries yet has no `observations` field at all.
+    for observation in _normalise_observations(observations):
         drs_id = str(observation.get("drs_id") or "").strip()
         if not drs_id or drs_id in seen:
             continue
@@ -263,7 +310,7 @@ def confirm(consignment_id, delivery_location, actor):
     if not entry:
         raise LookupError("No geocode cache entry is linked to this consignment.")
 
-    previous = _cache_previous(cache_id, entry)
+    previous = _cache_previous(cache_id, entry, consignment_id=consignment_id)
     observations = _normalise_observations(entry.get("observations"))
     accuracy = delivery_location.get("accuracy")
     drs_id = _drs_id(routing, consignment)
@@ -368,7 +415,7 @@ def correct(consignment_id, latitude, longitude, actor):
     if not entry or not cache_id:
         raise LookupError("Could not create a geocode cache entry.")
 
-    previous = _cache_previous(cache_id, entry, created=created)
+    previous = _cache_previous(cache_id, entry, created=created, consignment_id=consignment_id)
     visits = visit_count(entry)
     get_fs_client().collection("geocode_cache").document(cache_id).update({
         "latitude": float(latitude),
@@ -386,19 +433,77 @@ def correct(consignment_id, latitude, longitude, actor):
     return {"id": cache_id, "previous": previous, "visitCount": visits, "verified": True}
 
 
+def _used_by_other_rows(cache_id, consignment_id):
+    """True when routing rows other than the verdict's own consignment point at
+    this entry. Without the consignment id (legacy payloads) two references
+    are needed, since one of them may be the original consignment."""
+    rows = (
+        get_fs_client().collection(ROUTING_COLLECTION)
+        .where("geocode_cache_id", "==", cache_id).limit(3).stream()
+    )
+    ids = [row.id for row in rows]
+    if consignment_id:
+        return any(row_id != str(consignment_id) for row_id in ids)
+    return len(ids) >= 2
+
+
+def _restore_update(source_fields, absent):
+    update = {}
+    for name in RESTORE_FIELDS:
+        if name in source_fields:
+            value = _decode_value(name, source_fields[name])
+            if value is not _SKIP:
+                update[name] = value
+        elif name in absent:
+            update[name] = firestore.DELETE_FIELD
+    return update
+
+
 def restore(previous):
-    """Undo a confirm/correct response.  Accepts the exact returned payload."""
+    """Undo a confirm/correct response.  Accepts the exact returned payload.
+
+    Only the fields a verdict changes are written back, with update(), so
+    evidence added since the verdict survives and timestamps stay timestamps.
+    Accepts the version 2 payload, the older whole-entry payload and the
+    pre-Phase-3 flattened payload.
+    """
     previous = previous or {}
     cache_id = previous.get("id")
     if not cache_id:
         raise ValueError("previous.id is required")
     ref = get_fs_client().collection("geocode_cache").document(cache_id)
+    snap = ref.get()
+    if not snap.exists:
+        # Expired or merged away since the verdict: nothing to put back, and
+        # recreating a stub without its address would only add a broken entry.
+        invalidate_snapshot()
+        return {"id": cache_id, "restored": False, "reason": "entry_missing"}
     if previous.get("created"):
-        ref.delete()
+        if _used_by_other_rows(cache_id, previous.get("consignmentId")):
+            # Other parcels route by this entry now: stop serving it, don't delete.
+            ref.update({
+                "verified": False,
+                "unverified_reason": "verdict_undone",
+                "unverified_at": firestore.SERVER_TIMESTAMP,
+                "expire_at": datetime.now(timezone.utc)
+                + timedelta(days=GEOCODE_CACHE_UNVERIFIED_TTL_DAYS),
+                "updated_at": firestore.SERVER_TIMESTAMP,
+            })
+        else:
+            ref.delete()
+    elif isinstance(previous.get("fields"), dict):
+        update = _restore_update(previous["fields"], set(previous.get("absent") or ()))
+        if update:
+            ref.update({**update, "updated_at": firestore.SERVER_TIMESTAMP})
     else:
         entry = previous.get("entry")
         if isinstance(entry, dict):
-            ref.set(entry, merge=False)
+            # Older payload: the whole entry. Take only the verdict fields;
+            # one it did not have was absent before the verdict.
+            absent = {name for name in RESTORE_FIELDS if name not in entry}
+            update = _restore_update(entry, absent)
+            if update:
+                ref.update({**update, "updated_at": firestore.SERVER_TIMESTAMP})
         else:
             # Flags written by the pre-Phase-3 3PL service held only the
             # fields it used to mutate. Route their undo through the owner as
@@ -413,6 +518,13 @@ def restore(previous):
             }
             if not legacy_fields:
                 raise ValueError("previous.entry is required")
+            for name in ("verified_at", "updated_at"):
+                if isinstance(legacy_fields.get(name), str):
+                    parsed = _as_datetime(legacy_fields[name])
+                    if parsed is None:
+                        legacy_fields.pop(name)
+                    else:
+                        legacy_fields[name] = parsed
             ref.set(legacy_fields, merge=True)
     invalidate_snapshot()
     return {"id": cache_id, "restored": True}
