@@ -50,3 +50,15 @@ def health_osrm(response: Response, notify: bool = False):
                           f"OSRM health check OK (test route {result['test_route_m']} m, "
                           f"{result['ms']} ms).", force=True)
     return result
+
+
+@app.post("/internal/cache-audit")
+def internal_cache_audit():
+    """Weekly geocode-cache audit (Cloud Scheduler, Monday 09:10 IST). Reads
+    geocode_cache once and posts the summary to the Google Chat space; an
+    alert when spellings are shared, area-only addresses are verified,
+    exec-sourced entries without Google data grew, or the delivery p90 is
+    above 200 m. Read-only apart from its own geocode_cache_audits/<date>."""
+    from app.services import cache_audit
+
+    return cache_audit.run_weekly()
