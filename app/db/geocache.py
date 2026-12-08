@@ -245,13 +245,43 @@ def find_cache_entry(normalized: str):
     return docs[0].id, (docs[0].to_dict() or {})
 
 
-def find_cache_entry_by_place_id_near(place_id: str, result: dict, radius_meters=50):
-    """One place-id represents one Google location; reuse it only nearby."""
-    if not place_id or not result:
+# A place id is one Google location, but for a road, area or partial match it
+# is shared by every house on it; merging by it then made many different
+# addresses into one entry (B2). Only a result for the exact building counts.
+PRECISE_PLACE_TYPES = frozenset({"premise", "subpremise", "establishment", "point_of_interest"})
+COARSE_PLACE_TYPES = frozenset({"route", "locality", "postal_code"})
+
+
+def is_precise_place_result(result: dict) -> bool:
+    """True when Google matched the exact building, not a road or area."""
+    result = result or {}
+    if result.get("partial_match"):
+        return False
+    types = {str(t) for t in (result.get("types") or [])}
+    if types & COARSE_PLACE_TYPES or any(t.startswith("sublocality") for t in types):
+        return False
+    if types & PRECISE_PLACE_TYPES:
+        return True
+    return "street_address" in types and bool(result.get("street_number"))
+
+
+def _doors_conflict(normalized_a: str, normalized_b: str) -> bool:
+    doors_a = door_numbers(loose_key(match_key(normalized_a or "")))
+    doors_b = door_numbers(loose_key(match_key(normalized_b or "")))
+    return bool(doors_a and doors_b and not (doors_a <= doors_b or doors_b <= doors_a))
+
+
+def find_cache_entry_by_place_id_near(place_id: str, result: dict, radius_meters=50,
+                                      normalized: Optional[str] = None):
+    """One place-id represents one Google location; reuse it only nearby, only
+    for a precise result, and never across different door numbers."""
+    if not place_id or not result or not is_precise_place_result(result):
         return None
     latitude, longitude = result.get("latitude"), result.get("longitude")
     for doc in _collection().where("place_id", "==", place_id).stream():
         data = doc.to_dict() or {}
+        if normalized and _doors_conflict(normalized, data.get("address_normalized") or ""):
+            continue
         distance = distance_meters(latitude, longitude, data.get("latitude"), data.get("longitude"))
         if distance is not None and distance <= radius_meters:
             return doc.id, data
@@ -830,7 +860,7 @@ def save_to_cache(
     # physical location. Avoid one cache doc per spelling when place-id and
     # coordinates agree; record this spelling as a variant of the owner.
     same_place = find_cache_entry_by_place_id_near(
-        geocode_result.get("place_id"), geocode_result,
+        geocode_result.get("place_id"), geocode_result, normalized=normalized,
     )
     if same_place:
         existing_id, existing_data = same_place
