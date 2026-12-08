@@ -224,6 +224,14 @@ def get_cache_entry(cache_id: str):
     return (snap.id, snap.to_dict() or {}) if snap.exists else None
 
 
+def find_merged_keeper(cache_id: str):
+    """(id, data) of the entry an old id was merged into, or None (B10)."""
+    if not cache_id:
+        return None
+    docs = list(_collection().where("merged_from", "array_contains", cache_id).limit(1).stream())
+    return (docs[0].id, docs[0].to_dict() or {}) if docs else None
+
+
 def find_cache_entry(normalized: str):
     """Find any cache entry for an exact spelling or its variants.
 

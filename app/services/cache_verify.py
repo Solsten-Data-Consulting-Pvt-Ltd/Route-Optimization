@@ -32,6 +32,7 @@ from app.db.geocache import (
     CACHED_RESULT_FIELDS,
     distance_meters,
     find_cache_entry,
+    find_merged_keeper,
     get_cache_entry,
     invalidate_snapshot,
     normalize_address,
@@ -41,6 +42,7 @@ from app.db.geocache import (
 from app.services.address_match import (
     building_name_conflict, consignment_match_info, is_precise, loose_key, match_key,
 )
+from app.services.geocode_codes import SOURCE_CACHE_FUZZY
 
 
 PINCODE_RE = re.compile(r"\b\d{6}\b")
@@ -267,7 +269,9 @@ def _resolve_owner(consignment_id):
 
     cache_id = routing.get("geocode_cache_id")
     if cache_id:
-        hit = get_cache_entry(cache_id)
+        # B10: an entry merged into another (3PL merge tool, 8 Dec clean-up)
+        # is gone; its keeper lists the old id in merged_from.
+        hit = get_cache_entry(cache_id) or find_merged_keeper(cache_id)
         if hit and _names_other_building(hit[1], address):
             _detach_foreign_owner(hit[0], address)
         elif hit:
@@ -296,6 +300,30 @@ def _resolve_owner(consignment_id):
     return None, None, routing, consignment
 
 
+# A borrowed pin's entry takes a delivery as evidence only this close to it.
+BORROWED_EVIDENCE_RADIUS_METERS = 150
+
+
+def _consignment_address(routing, consignment):
+    receiver = consignment.get("receiver") or {}
+    return receiver.get("address") or routing.get("receiverAddress") or ""
+
+
+def is_borrowed(entry, routing, consignment):
+    """True when the parcel's pin came from ANOTHER address's entry.
+
+    A fuzzy or building-name hit (geocode_source cache_fuzzy) serves a pin from
+    an entry saved under different text. Corrections and evidence for this
+    parcel belong to its own address, not to that entry (T6/B3). Not borrowed
+    once a correction gave the parcel its own entry (geocode_cache_owned), or
+    when the entry's own text is this address.
+    """
+    if routing.get("geocode_source") != SOURCE_CACHE_FUZZY or routing.get("geocode_cache_owned"):
+        return False
+    own = normalize_address(_consignment_address(routing, consignment))
+    return bool(own) and (entry or {}).get("address_normalized") != own
+
+
 def _pincodes(routing, consignment):
     values = set()
     for value in (routing.get("pincode"), (consignment.get("receiver") or {}).get("address"),
@@ -315,6 +343,14 @@ def confirm(consignment_id, delivery_location, actor):
     accuracy = delivery_location.get("accuracy")
     drs_id = _drs_id(routing, consignment)
     accepted = accuracy is None or accuracy <= GEOCODE_CACHE_MAX_OBSERVATION_ACCURACY_METERS
+    borrowed_far = is_borrowed(entry, routing, consignment) and not _within(
+        entry.get("latitude"), entry.get("longitude"),
+        delivery_location.get("latitude"), delivery_location.get("longitude"),
+        BORROWED_EVIDENCE_RADIUS_METERS,
+    )
+    if borrowed_far:
+        # Another address's entry: a delivery this far off says nothing about it.
+        accepted = False
     new_observation = None
     if accepted and drs_id and not any(str(item.get("drs_id")) == drs_id for item in observations):
         new_observation = {
@@ -330,7 +366,7 @@ def confirm(consignment_id, delivery_location, actor):
     was_verified = entry.get("verified") is True
     # Deliveries verify only a precise (building-level) address; an area-only
     # one keeps its observation but waits for a person (T2/B5).
-    verify = (not was_verified and visits >= GEOCODE_CACHE_MIN_VISITS
+    verify = (not was_verified and not borrowed_far and visits >= GEOCODE_CACHE_MIN_VISITS
               and entry_is_precise(entry))
     # A verified pin goes back to review only after several separate far runs;
     # one late mark (Shahi Exports, 2.7 km) must not undo a person's pin.
@@ -399,9 +435,34 @@ def confirm(consignment_id, delivery_location, actor):
     }
 
 
+def _own_entry_for_borrowed(cache_id, routing, consignment, latitude, longitude):
+    """Give a fuzzy-served parcel its own entry; the served one keeps its pin.
+
+    A fuzzy hit recorded this spelling as a variant of the served entry; it is
+    removed there first so the new pin lands on the parcel's own address.
+    Returns (own_id, own_entry, created).
+    """
+    address = _consignment_address(routing, consignment)
+    _detach_foreign_owner(cache_id, address)
+    created = find_cache_entry(normalize_address(address)) is None
+    result = {field: None for field in CACHED_RESULT_FIELDS}
+    result.update({"latitude": latitude, "longitude": longitude, "pincode": routing.get("pincode")})
+    own_id = save_to_cache(address, result, lookup_address=address, source="verified")
+    hit = get_cache_entry(own_id) if own_id else None
+    if not hit:
+        raise LookupError("Could not create a geocode cache entry for this address.")
+    return own_id, hit[1], created
+
+
 def correct(consignment_id, latitude, longitude, actor):
     cache_id, entry, routing, consignment = _resolve_owner(consignment_id)
     created = False
+    owned = None
+    if entry and is_borrowed(entry, routing, consignment):
+        cache_id, entry, created = _own_entry_for_borrowed(
+            cache_id, routing, consignment, latitude, longitude,
+        )
+        owned = True
     if not entry:
         receiver = consignment.get("receiver") or {}
         address = receiver.get("address") or routing.get("receiverAddress") or ""
@@ -428,7 +489,10 @@ def correct(consignment_id, latitude, longitude, actor):
         "expire_at": firestore.DELETE_FIELD,
         "updated_at": firestore.SERVER_TIMESTAMP,
     })
-    set_routing_cache_metadata({consignment_id: {"cache_id": cache_id, "person_corrected": True}})
+    set_routing_cache_metadata({consignment_id: {
+        "cache_id": cache_id, "person_corrected": True,
+        **({"owned": True} if owned else {}),
+    }})
     invalidate_snapshot()
     return {"id": cache_id, "previous": previous, "visitCount": visits, "verified": True}
 

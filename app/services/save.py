@@ -796,6 +796,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             cache_metadata_by_cid[consignment_id] = {
                 "cache_id": cache_id,
                 "person_corrected": bool(confirmed and confirmed.corrected),
+                "owned": False,
             }
 
         exception_flag = derive_exception_flag(geocode_result)
