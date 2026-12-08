@@ -51,11 +51,25 @@ class _Ref:
 
 
 class _Collection:
-    def __init__(self, docs):
-        self.docs = docs
+    def __init__(self, docs, conds=()):
+        self.docs, self.conds = docs, conds
 
     def document(self, doc_id):
         return _Ref(self.docs, doc_id)
+
+    def where(self, field, op, value):
+        return _Collection(self.docs, self.conds + ((field, op, value),))
+
+    def limit(self, _n):
+        return self
+
+    def stream(self):
+        for doc_id, data in list(self.docs.items()):
+            if all((data.get(f) == v) if op == "==" else (v in (data.get(f) or []))
+                   for f, op, v in self.conds):
+                snap = _Snap(data)
+                snap.id = doc_id
+                yield snap
 
 
 class _Client:
@@ -152,11 +166,15 @@ class CacheVerificationTests(_OwnerFixture):
         self.assertTrue(self.entry["verified"])
         self.assertEqual((self.entry["latitude"], self.entry["longitude"]), (12.1, 77.1))
 
-    def test_restore_replaces_old_entry_and_deletes_new_one(self):
+    def test_restore_puts_back_verdict_fields_and_deletes_new_one(self):
         previous = {"id": "cache-1", "created": False, "entry": {"latitude": 1.0}}
         result = cache_verify.restore(previous)
         self.assertEqual(result, {"id": "cache-1", "restored": True})
-        self.assertEqual(self.client._docs["geocode_cache"]["cache-1"], {"latitude": 1.0})
+        doc = self.client._docs["geocode_cache"]["cache-1"]
+        self.assertEqual(doc["latitude"], 1.0)
+        self.assertNotIn("longitude", doc)          # absent before the verdict
+        self.assertNotIn("verified", doc)
+        self.assertEqual(doc["address_normalized"], "12 main road bengaluru")  # not a verdict field
 
         self.client._docs["geocode_cache"]["new-cache"] = {"latitude": 2.0}
         cache_verify.restore({"id": "new-cache", "created": True, "entry": {}})
@@ -172,6 +190,76 @@ class CacheVerificationTests(_OwnerFixture):
         self.assertEqual((self.entry["latitude"], self.entry["longitude"]), (11.0, 76.0))
         self.assertFalse(self.entry["verified"])
         self.assertIn("observations", self.entry)
+
+
+class RestoreTests(_OwnerFixture):
+    """T5 (B4): undo restores only what a verdict changed, as real timestamps."""
+
+    @staticmethod
+    def _through_json(previous):
+        import json
+        return json.loads(json.dumps(previous, default=str))   # FastAPI + 3PL round trip
+
+    def test_confirm_then_restore_keeps_later_evidence_and_a_real_expire_at(self):
+        from datetime import datetime, timedelta, timezone
+        expire = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+        self.entry["expire_at"] = expire
+        result = cache_verify.confirm("C1", observation("x", 12.0001, 77.0), "driver")
+        self.assertTrue(self.entry["verified"])
+        self.assertNotIn("expire_at", self.entry)
+        self.entry["observations"].append(observation("DRS-LATER", 12.0002, 77.0))
+
+        cache_verify.restore(self._through_json(result["previous"]))
+        self.assertFalse(self.entry["verified"])
+        self.assertIsInstance(self.entry["expire_at"], datetime)
+        self.assertEqual(self.entry["expire_at"], expire)
+        self.assertNotIn("verified_by", self.entry)
+        self.assertEqual(len(self.entry["observations"]), 2)
+        self.assertEqual((self.entry["latitude"], self.entry["longitude"]), (12.0, 77.0))
+
+    def test_correct_then_restore_puts_the_pin_back(self):
+        result = cache_verify.correct("C1", 12.1, 77.1, "admin")
+        self.assertEqual(result["previous"]["version"], 2)
+        cache_verify.restore(self._through_json(result["previous"]))
+        self.assertEqual((self.entry["latitude"], self.entry["longitude"]), (12.0, 77.0))
+        self.assertFalse(self.entry["verified"])
+
+    def test_legacy_whole_entry_with_text_timestamps(self):
+        from datetime import datetime
+        self.entry["observations"] = [observation("D1")]
+        cache_verify.restore({"id": "cache-1", "created": False, "entry": {
+            "latitude": 11.0, "longitude": 76.0, "verified": True, "verified_by": "ops",
+            "verified_at": "2026-12-01T10:00:00+00:00", "source": "verified",
+            "created_at": "2026-11-01T10:00:00+00:00", "observations": [],
+        }})
+        self.assertIsInstance(self.entry["verified_at"], datetime)
+        self.assertEqual(len(self.entry["observations"]), 1)     # untouched
+        self.assertNotIn("created_at", self.entry)               # never written back
+        self.assertEqual((self.entry["latitude"], self.entry["verified"]), (11.0, True))
+
+    def test_created_entry_used_by_other_rows_is_unverified_not_deleted(self):
+        self.client._docs["geocode_cache"]["new"] = {"latitude": 1.0, "verified": True}
+        self.client._docs["consignments_routing"] = {
+            "C1": {"geocode_cache_id": "new"}, "C9": {"geocode_cache_id": "new"},
+        }
+        cache_verify.restore({"id": "new", "created": True, "version": 2,
+                              "fields": {}, "absent": [], "consignmentId": "C1"})
+        doc = self.client._docs["geocode_cache"]["new"]
+        self.assertFalse(doc["verified"])
+        self.assertEqual(doc["unverified_reason"], "verdict_undone")
+
+    def test_created_entry_only_used_by_its_own_consignment_is_deleted(self):
+        self.client._docs["geocode_cache"]["new"] = {"latitude": 1.0, "verified": True}
+        self.client._docs["consignments_routing"] = {"C1": {"geocode_cache_id": "new"}}
+        cache_verify.restore({"id": "new", "created": True, "version": 2,
+                              "fields": {}, "absent": [], "consignmentId": "C1"})
+        self.assertNotIn("new", self.client._docs["geocode_cache"])
+
+    def test_missing_entry_is_reported_not_recreated(self):
+        result = cache_verify.restore({"id": "gone", "created": False, "version": 2,
+                                       "fields": {"latitude": 1.0}, "absent": []})
+        self.assertFalse(result["restored"])
+        self.assertNotIn("gone", self.client._docs["geocode_cache"])
 
 
 class VerifyRulesTests(_OwnerFixture):
