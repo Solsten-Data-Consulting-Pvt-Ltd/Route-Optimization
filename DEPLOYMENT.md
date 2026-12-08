@@ -469,6 +469,23 @@ server"). One-time setup, per environment (dev first):
    The invoker service account needs `roles/run.invoker` on the service. Run it once
    by hand (`gcloud scheduler jobs run osrm-health-0700 ...`): the Chat space should
    get "OSRM health check OK".
+
+   **Weekly geocode-cache audit** (Monday 09:10 IST, same webhook and invoker):
+
+   ```bash
+   gcloud scheduler jobs create http cache-audit-weekly --project <PROJECT_ID> --location asia-south1 \
+     --schedule "10 9 * * 1" --time-zone "Asia/Kolkata" --http-method POST \
+     --uri "https://<SERVICE_URL>/internal/cache-audit" \
+     --oidc-service-account-email <INVOKER_SERVICE_ACCOUNT> --oidc-token-audience "https://<SERVICE_URL>" \
+     --attempt-deadline 300s
+   ```
+
+   It reads `geocode_cache` once, stores the headline counts in
+   `geocode_cache_audits/<date>` and posts "Geocode cache audit OK" or "... NEEDS A
+   LOOK" with the reasons: spellings owned by several entries, area-only addresses
+   verified, exec-sourced entries without Google data grown since last week, or
+   delivery-to-pin p90 above 200 m. Run it once by hand after creating the job.
+   The same audit runs locally with `python scratch/cache_audit.py --out <file>.json`.
 4. **Switching:** set `featureFlags/roadDistanceProvider` to `{ "value": "osrm" }`
    (back to `"google"` is instant, no deploy). Watch `routing_runs`:
    `provider`, `osrm_errors`, `snap_outliers`, `estimated_pairs`.
