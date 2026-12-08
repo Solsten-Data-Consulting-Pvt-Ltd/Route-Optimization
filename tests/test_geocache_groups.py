@@ -265,20 +265,23 @@ class CreateOnlyTests(unittest.TestCase):
         self.assertEqual(len(self.col.docs), 1)
         self.assertTrue(doc["verified"])              # not reset
         self.assertEqual(doc["hit_count"], 7)         # not reset
-        self.assertEqual(doc["latitude"], RESULT["latitude"])  # payload refreshed
+        self.assertEqual(doc["latitude"], 1.0)        # verified pin not moved (T1)
+        self.assertEqual(doc["place_id"], RESULT["place_id"])  # metadata refreshed
 
     def test_an_entry_with_the_same_text_under_another_id_is_updated_not_doubled(self):
         addr = "12 MG Road, Bengaluru 560001"
         normalized = geocache.normalize_address(addr)
         self.col.docs["legacyAutoId123"] = {
             "address_normalized": normalized, "verified": True, "hit_count": 4,
+            "latitude": 12.5, "longitude": 77.5,
         }
         geocache.save_to_cache(addr, RESULT, lookup_address=addr)
 
         self.assertEqual(list(self.col.docs), ["legacyAutoId123"])   # no second doc
         self.assertTrue(self.col.docs["legacyAutoId123"]["verified"])
         self.assertEqual(self.col.docs["legacyAutoId123"]["hit_count"], 4)
-        self.assertEqual(self.col.docs["legacyAutoId123"]["latitude"], RESULT["latitude"])
+        self.assertEqual(self.col.docs["legacyAutoId123"]["latitude"], 12.5)   # verified pin kept
+        self.assertEqual(self.col.docs["legacyAutoId123"]["place_id"], RESULT["place_id"])
 
     def test_a_brand_new_address_still_creates_one_unverified_doc(self):
         addr = "77 Park Avenue, Bengaluru 560002"

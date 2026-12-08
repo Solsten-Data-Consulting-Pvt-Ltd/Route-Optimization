@@ -275,6 +275,35 @@ def _expiry_fields(existing: Optional[dict] = None) -> dict:
     }
 
 
+# A verified entry's pin is a verdict (deliveries or a person agreed with it).
+# Only a person moving the pin may change these through save_to_cache;
+# everything else (an executive accepting the shown pin, a Places refresh, a
+# place-id reuse) leaves them alone. cache_verify.correct is the other writer.
+VERIFIED_PIN_FIELDS = ("latitude", "longitude", "source", "partial_match", "location_type")
+PERSON_CORRECTION_SOURCES = frozenset({"exec_corrected"})
+
+
+def _blank(value) -> bool:
+    return value is None or (isinstance(value, (str, list)) and len(value) == 0)
+
+
+def _update_payload(payload: dict, existing: Optional[dict]) -> dict:
+    """The part of `payload` an UPDATE of `existing` may write.
+
+    * Never blank a stored field: a confirmed-location save carries only
+      lat/lng/formatted_address, and writing its None/""/[] for place_id,
+      locality, area, types ... wiped the entry's Google details (B1).
+    * Never move a verified pin or rewrite its source, unless a person
+      corrected the pin (`exec_corrected`).
+    `create()` of a new entry keeps the full payload.
+    """
+    out = {key: value for key, value in payload.items() if not _blank(value)}
+    if (existing or {}).get("verified") is True and payload.get("source") not in PERSON_CORRECTION_SOURCES:
+        for key in VERIFIED_PIN_FIELDS:
+            out.pop(key, None)
+    return out
+
+
 def _verified_entries():
     """Verified cache entries, loaded once per process and reused for the TTL.
 
@@ -662,15 +691,16 @@ def save_to_cache(
             # would compute cache_key() of it, find nothing at THAT id, and
             # wrongly create a duplicate doc instead of finding this one.
             # Only the array (which _exact_lookup also checks) is grown.
+            sibling_data = siblings[0].to_dict()
             sibling_payload = {
-                k: v for k, v in payload.items()
+                k: v for k, v in _update_payload(payload, sibling_data).items()
                 if k not in ("address_normalized", "address_raw", "geocode_address_raw")
             }
             siblings[0].reference.update({
                 **sibling_payload,
                 **group_update,
                 **label_update,
-                **_expiry_fields(siblings[0].to_dict()),
+                **_expiry_fields(sibling_data),
                 "address_normalized_variants": firestore.ArrayUnion([normalized]),
             })
             return siblings[0].id
@@ -680,8 +710,9 @@ def save_to_cache(
     # payload is refreshed.
     existing = doc_ref.get()
     if existing.exists:
-        doc_ref.update({**payload, **group_update, **label_update,
-                        **_expiry_fields(existing.to_dict())})
+        existing_data = existing.to_dict()
+        doc_ref.update({**_update_payload(payload, existing_data), **group_update, **label_update,
+                        **_expiry_fields(existing_data)})
         _record_variant(doc_ref, normalized)
         return doc_ref.id
 
@@ -696,13 +727,14 @@ def save_to_cache(
         .stream()
     )
     if same_text:
+        text_data = same_text[0].to_dict()
         text_payload = {
-            k: v for k, v in payload.items()
+            k: v for k, v in _update_payload(payload, text_data).items()
             if k not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
         same_text[0].reference.update(
             {**text_payload, **group_update, **label_update,
-             **_expiry_fields(same_text[0].to_dict())}
+             **_expiry_fields(text_data)}
         )
         _record_variant(same_text[0].reference, normalized)
         return same_text[0].id
@@ -722,13 +754,14 @@ def save_to_cache(
         .stream()
     )
     if variant_matches:
+        variant_data = variant_matches[0].to_dict()
         sibling_payload = {
-            k: v for k, v in payload.items()
+            k: v for k, v in _update_payload(payload, variant_data).items()
             if k not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
         variant_matches[0].reference.update(
             {**sibling_payload, **group_update, **label_update,
-             **_expiry_fields(variant_matches[0].to_dict())}
+             **_expiry_fields(variant_data)}
         )
         _record_variant(variant_matches[0].reference, normalized)
         return variant_matches[0].id
@@ -743,7 +776,7 @@ def save_to_cache(
         existing_id, existing_data = same_place
         owner_ref = _collection().document(existing_id)
         owner_payload = {
-            key: value for key, value in payload.items()
+            key: value for key, value in _update_payload(payload, existing_data).items()
             if key not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
         owner_ref.update({
@@ -774,8 +807,9 @@ def save_to_cache(
         })
         return doc_ref.id
     except AlreadyExists:
-        doc_ref.update({**payload, **group_update, **label_update,
-                        **_expiry_fields(doc_ref.get().to_dict())})
+        raced_data = doc_ref.get().to_dict()
+        doc_ref.update({**_update_payload(payload, raced_data), **group_update, **label_update,
+                        **_expiry_fields(raced_data)})
         _record_variant(doc_ref, normalized)
         return doc_ref.id
 
