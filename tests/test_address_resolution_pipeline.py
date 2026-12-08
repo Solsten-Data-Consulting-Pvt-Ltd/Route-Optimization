@@ -145,7 +145,7 @@ class CacheTierTests(unittest.TestCase):
             [_Doc("C1")], use_v2=True, cache=(pin(), "exact_hit", "cache-1"),
         )
         mocks["cache_metadata"].assert_called_once_with({
-            "C1": {"cache_id": "cache-1", "person_corrected": False},
+            "C1": {"cache_id": "cache-1", "person_corrected": False, "owned": False},
         })
 
 

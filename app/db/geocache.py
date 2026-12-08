@@ -82,8 +82,8 @@ from app.config import (
 )
 from app.db.clients import get_fs_client
 from app.services.address_match import (
-    building_name_conflict, door_numbers, is_precise, loose_key, match_key,
-    name_match_words, name_words_in_text,
+    ORG_UNIT_WORDS, building_name_conflict, door_numbers, is_precise, loose_key,
+    match_key, name_match_words, name_words_in_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -224,6 +224,14 @@ def get_cache_entry(cache_id: str):
     return (snap.id, snap.to_dict() or {}) if snap.exists else None
 
 
+def find_merged_keeper(cache_id: str):
+    """(id, data) of the entry an old id was merged into, or None (B10)."""
+    if not cache_id:
+        return None
+    docs = list(_collection().where("merged_from", "array_contains", cache_id).limit(1).stream())
+    return (docs[0].id, docs[0].to_dict() or {}) if docs else None
+
+
 def find_cache_entry(normalized: str):
     """Find any cache entry for an exact spelling or its variants.
 
@@ -245,13 +253,43 @@ def find_cache_entry(normalized: str):
     return docs[0].id, (docs[0].to_dict() or {})
 
 
-def find_cache_entry_by_place_id_near(place_id: str, result: dict, radius_meters=50):
-    """One place-id represents one Google location; reuse it only nearby."""
-    if not place_id or not result:
+# A place id is one Google location, but for a road, area or partial match it
+# is shared by every house on it; merging by it then made many different
+# addresses into one entry (B2). Only a result for the exact building counts.
+PRECISE_PLACE_TYPES = frozenset({"premise", "subpremise", "establishment", "point_of_interest"})
+COARSE_PLACE_TYPES = frozenset({"route", "locality", "postal_code"})
+
+
+def is_precise_place_result(result: dict) -> bool:
+    """True when Google matched the exact building, not a road or area."""
+    result = result or {}
+    if result.get("partial_match"):
+        return False
+    types = {str(t) for t in (result.get("types") or [])}
+    if types & COARSE_PLACE_TYPES or any(t.startswith("sublocality") for t in types):
+        return False
+    if types & PRECISE_PLACE_TYPES:
+        return True
+    return "street_address" in types and bool(result.get("street_number"))
+
+
+def _doors_conflict(normalized_a: str, normalized_b: str) -> bool:
+    doors_a = door_numbers(loose_key(match_key(normalized_a or "")))
+    doors_b = door_numbers(loose_key(match_key(normalized_b or "")))
+    return bool(doors_a and doors_b and not (doors_a <= doors_b or doors_b <= doors_a))
+
+
+def find_cache_entry_by_place_id_near(place_id: str, result: dict, radius_meters=50,
+                                      normalized: Optional[str] = None):
+    """One place-id represents one Google location; reuse it only nearby, only
+    for a precise result, and never across different door numbers."""
+    if not place_id or not result or not is_precise_place_result(result):
         return None
     latitude, longitude = result.get("latitude"), result.get("longitude")
     for doc in _collection().where("place_id", "==", place_id).stream():
         data = doc.to_dict() or {}
+        if normalized and _doors_conflict(normalized, data.get("address_normalized") or ""):
+            continue
         distance = distance_meters(latitude, longitude, data.get("latitude"), data.get("longitude"))
         if distance is not None and distance <= radius_meters:
             return doc.id, data
@@ -273,6 +311,35 @@ def _expiry_fields(existing: Optional[dict] = None) -> dict:
         "expire_at": datetime.now(timezone.utc)
         + timedelta(days=GEOCODE_CACHE_UNVERIFIED_TTL_DAYS)
     }
+
+
+# A verified entry's pin is a verdict (deliveries or a person agreed with it).
+# Only a person moving the pin may change these through save_to_cache;
+# everything else (an executive accepting the shown pin, a Places refresh, a
+# place-id reuse) leaves them alone. cache_verify.correct is the other writer.
+VERIFIED_PIN_FIELDS = ("latitude", "longitude", "source", "partial_match", "location_type")
+PERSON_CORRECTION_SOURCES = frozenset({"exec_corrected"})
+
+
+def _blank(value) -> bool:
+    return value is None or (isinstance(value, (str, list)) and len(value) == 0)
+
+
+def _update_payload(payload: dict, existing: Optional[dict]) -> dict:
+    """The part of `payload` an UPDATE of `existing` may write.
+
+    * Never blank a stored field: a confirmed-location save carries only
+      lat/lng/formatted_address, and writing its None/""/[] for place_id,
+      locality, area, types ... wiped the entry's Google details (B1).
+    * Never move a verified pin or rewrite its source, unless a person
+      corrected the pin (`exec_corrected`).
+    `create()` of a new entry keeps the full payload.
+    """
+    out = {key: value for key, value in payload.items() if not _blank(value)}
+    if (existing or {}).get("verified") is True and payload.get("source") not in PERSON_CORRECTION_SOURCES:
+        for key in VERIFIED_PIN_FIELDS:
+            out.pop(key, None)
+    return out
 
 
 def _verified_entries():
@@ -379,6 +446,66 @@ def _entry_text(data: dict) -> str:
     return " ".join(str(p) for p in parts if p)
 
 
+def _usable_names(match_names, landmark=None):
+    """Building names worth matching on: 2+ distinctive words, not only the
+    label's landmark words. Each name is returned as its word list."""
+    landmark_words = set(name_match_words(landmark or ""))
+    names = []
+    for name in match_names or []:
+        words = name_match_words(name)
+        if len(words) < 2 or set(words) <= landmark_words:
+            continue
+        names.append(words)
+    return names
+
+
+SAME_BUILDING_RADIUS_METERS = 50
+
+
+def _same_building_nearby(match_names, landmark, geocode_result, requested_pin, normalized):
+    """(doc_id, data) of the ONE verified entry this new spelling belongs to, or None.
+
+    A label that starts with a department or shop name ("INWARD DEPT, Ujjivan
+    Small Finance Bank, BMTC Building ...") matches no entry by text, variant,
+    memo group or place id, so it used to create a new entry each time (B12).
+    It joins a verified entry when:
+      * a building name from the label (2+ distinctive words, not only landmark
+        words) is fully present in the entry's text, as in _name_lookup;
+      * a pincode on both sides agrees;
+      * the entry's pin is within SAME_BUILDING_RADIUS_METERS of the new result;
+      * the two labels don't name different businesses (building_name_conflict,
+        ignoring department words: AU Bank vs Kotak in one building stay apart);
+      * exactly one entry qualifies.
+    """
+    names = _usable_names(match_names, landmark)
+    latitude, longitude = (geocode_result or {}).get("latitude"), (geocode_result or {}).get("longitude")
+    if not names or latitude is None or longitude is None:
+        return None
+    new_key = loose_key(match_key(normalized))
+    hits = []
+    for doc_id, data in _verified_entries():
+        gap = distance_meters(latitude, longitude, data.get("latitude"), data.get("longitude"))
+        if gap is None or gap > SAME_BUILDING_RADIUS_METERS:
+            continue
+        if requested_pin:
+            entry_pins = _label_evidence_pincodes(data)
+            if entry_pins and requested_pin not in entry_pins:
+                continue
+        text = _entry_text(data)
+        if not any(name_words_in_text(words, text) for words in names):
+            continue
+        entry_key = loose_key(match_key(data.get("address_normalized") or ""))
+        if building_name_conflict(new_key, entry_key, ignore=ORG_UNIT_WORDS):
+            continue
+        hits.append((doc_id, data))
+    if len(hits) != 1:
+        if hits:
+            logger.info("Same-building attach skipped: %d entries qualify for '%s'",
+                        len(hits), normalized[:60])
+        return None
+    return hits[0]
+
+
 def _name_lookup(match_names, requested_pin=None, landmark=None):
     """Building-name match against VERIFIED entries, after exact and fuzzy miss.
 
@@ -399,13 +526,7 @@ def _name_lookup(match_names, requested_pin=None, landmark=None):
     Returns (doc_id, data) of the matching entry nearest the matches' centre, or
     None. Never raises on a bad entry.
     """
-    landmark_words = set(name_match_words(landmark or ""))
-    names = []
-    for name in match_names or []:
-        words = name_match_words(name)
-        if len(words) < 2 or set(words) <= landmark_words:
-            continue
-        names.append(words)
+    names = _usable_names(match_names, landmark)
     if not names:
         return None
 
@@ -598,6 +719,8 @@ def save_to_cache(
     lookup_address: Optional[str] = None,
     source: str = "api",
     drs_memo_group: Optional[str] = None,
+    match_names=None,
+    landmark: Optional[str] = None,
 ) -> Optional[str]:
     """Persist a geocode result to the cache.
 
@@ -614,6 +737,10 @@ def save_to_cache(
     reused from another consignment in the same DRS. `drs_memo_group` links
     all address variants that share one DRS-memo pin, so end-of-day
     verification can verify them together (see `verify_cache_group`).
+
+    `match_names`/`landmark` (the label's building names, see
+    address_match_names) let a new spelling of a known building join that
+    building's verified entry instead of creating another (_same_building_nearby).
     """
     key_str = lookup_address if lookup_address else address
     normalized = normalize_address(key_str)
@@ -662,15 +789,16 @@ def save_to_cache(
             # would compute cache_key() of it, find nothing at THAT id, and
             # wrongly create a duplicate doc instead of finding this one.
             # Only the array (which _exact_lookup also checks) is grown.
+            sibling_data = siblings[0].to_dict()
             sibling_payload = {
-                k: v for k, v in payload.items()
+                k: v for k, v in _update_payload(payload, sibling_data).items()
                 if k not in ("address_normalized", "address_raw", "geocode_address_raw")
             }
             siblings[0].reference.update({
                 **sibling_payload,
                 **group_update,
                 **label_update,
-                **_expiry_fields(siblings[0].to_dict()),
+                **_expiry_fields(sibling_data),
                 "address_normalized_variants": firestore.ArrayUnion([normalized]),
             })
             return siblings[0].id
@@ -680,8 +808,9 @@ def save_to_cache(
     # payload is refreshed.
     existing = doc_ref.get()
     if existing.exists:
-        doc_ref.update({**payload, **group_update, **label_update,
-                        **_expiry_fields(existing.to_dict())})
+        existing_data = existing.to_dict()
+        doc_ref.update({**_update_payload(payload, existing_data), **group_update, **label_update,
+                        **_expiry_fields(existing_data)})
         _record_variant(doc_ref, normalized)
         return doc_ref.id
 
@@ -696,13 +825,14 @@ def save_to_cache(
         .stream()
     )
     if same_text:
+        text_data = same_text[0].to_dict()
         text_payload = {
-            k: v for k, v in payload.items()
+            k: v for k, v in _update_payload(payload, text_data).items()
             if k not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
         same_text[0].reference.update(
             {**text_payload, **group_update, **label_update,
-             **_expiry_fields(same_text[0].to_dict())}
+             **_expiry_fields(text_data)}
         )
         _record_variant(same_text[0].reference, normalized)
         return same_text[0].id
@@ -722,13 +852,14 @@ def save_to_cache(
         .stream()
     )
     if variant_matches:
+        variant_data = variant_matches[0].to_dict()
         sibling_payload = {
-            k: v for k, v in payload.items()
+            k: v for k, v in _update_payload(payload, variant_data).items()
             if k not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
         variant_matches[0].reference.update(
             {**sibling_payload, **group_update, **label_update,
-             **_expiry_fields(variant_matches[0].to_dict())}
+             **_expiry_fields(variant_data)}
         )
         _record_variant(variant_matches[0].reference, normalized)
         return variant_matches[0].id
@@ -737,13 +868,13 @@ def save_to_cache(
     # physical location. Avoid one cache doc per spelling when place-id and
     # coordinates agree; record this spelling as a variant of the owner.
     same_place = find_cache_entry_by_place_id_near(
-        geocode_result.get("place_id"), geocode_result,
+        geocode_result.get("place_id"), geocode_result, normalized=normalized,
     )
     if same_place:
         existing_id, existing_data = same_place
         owner_ref = _collection().document(existing_id)
         owner_payload = {
-            key: value for key, value in payload.items()
+            key: value for key, value in _update_payload(payload, existing_data).items()
             if key not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
         owner_ref.update({
@@ -754,6 +885,27 @@ def save_to_cache(
             "address_normalized_variants": firestore.ArrayUnion([normalized]),
         })
         return existing_id
+
+    # A new spelling of a verified building ("INWARD DEPT, Ujjivan ..." next to
+    # "Operations Department, Ujjivan ..."): add it as a variant of that entry.
+    # The entry's pin and Google details are left as they are.
+    pin_match = PINCODE_RE.search(address or "") or PINCODE_RE.search(key_str or "")
+    same_building = _same_building_nearby(
+        match_names, landmark, geocode_result,
+        pin_match.group(0) if pin_match else None, normalized,
+    )
+    if same_building:
+        building_id, building_data = same_building
+        _collection().document(building_id).update({
+            **group_update,
+            **label_update,
+            **_expiry_fields(building_data),
+            "address_normalized_variants": firestore.ArrayUnion([normalized]),
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        })
+        logger.info("New spelling '%s' joined same-building entry %s", normalized[:60], building_id)
+        invalidate_snapshot()
+        return building_id
 
     # create() (not set()): if another request wrote this same id after the
     # exists() check above, set() would replace that doc wholesale and reset its
@@ -774,8 +926,9 @@ def save_to_cache(
         })
         return doc_ref.id
     except AlreadyExists:
-        doc_ref.update({**payload, **group_update, **label_update,
-                        **_expiry_fields(doc_ref.get().to_dict())})
+        raced_data = doc_ref.get().to_dict()
+        doc_ref.update({**_update_payload(payload, raced_data), **group_update, **label_update,
+                        **_expiry_fields(raced_data)})
         _record_variant(doc_ref, normalized)
         return doc_ref.id
 

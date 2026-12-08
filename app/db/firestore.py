@@ -314,6 +314,10 @@ def set_routing_cache_metadata(metadata_by_consignment):
             and previous_source in AUTOMATED_GEO_SOURCES
         ):
             payload["geocode_source_original"] = previous_source
+        if "owned" in (metadata or {}):
+            # True once a correction gave a fuzzy-served parcel its own entry
+            # (cache_verify.correct); a fresh save resets it.
+            payload["geocode_cache_owned"] = bool(metadata["owned"])
         batch.set(doc_ref, payload, merge=True)
         count += 1
         if count % FIRESTORE_BATCH_SIZE == 0:

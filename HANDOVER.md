@@ -195,6 +195,15 @@ python -m unittest discover -s tests                        # no GCP access need
 5. **§5.4 EOD feedback endpoint** (`POST /eod-delivery-feedback` → BigQuery `delivery_audit`), plus the mobile-app change to send reason codes A–D. The evaluation already expects the column names listed in the spec and its README.
 6. **Automation:** after a successful manual §5.5 run, a weekly Cloud Run Job + Cloud Scheduler run (still flag-gated). Pincode-pair learning could be a BigQuery scheduled query.
 7. **README:** add `/geocode/preview` to the endpoint table.
+8. **Geocode cache fixes, 8 Dec 2026** (all merged into `dev`, not yet deployed; plan in the project doc `geocode-cache-fix-implementation-plan-2026-12-08.md`):
+   - T1 `fix/geocache-save-protect` (B1): `save_to_cache` never blanks stored fields; a verified pin, its source and precision move only on an `exec_corrected` save.
+   - T2 `fix/geocache-verify-rules` (B5): deliveries never verify area-only addresses; a verified entry keeps `source`/`verified_by`/`verified_at` (adds `last_confirmed_at`, `confirm_count`); 2 separate DRS runs > 500 m since verification send it back to review (`unverified_reason = deliveries_far_from_pin`, 14-day expiry). Config `GEOCODE_CACHE_REVIEW_*`.
+   - T5 `fix/geocache-restore-fields` (B4): `previous` v2 holds only verdict fields with `{"$ts": iso}` timestamps; `restore` updates (no replace); an undone created entry used by other rows is unverified, not deleted. Also fixes `/correct` crashing on an entry without observations.
+   - T3 `fix/geocache-same-building` (B12): a new spelling of a verified building within 50 m (same 2+ word name, same pincode, no other-business conflict; department words ignored) becomes a variant of that entry.
+   - T4 `fix/geocache-place-id-precise` (B2): place-id reuse only for precise Google results and without door-number conflict.
+   - T6 `fix/geocache-borrowed-owner` (B3, B10): a correction on a fuzzy-served parcel goes to its own entry (routing `geocode_cache_owned = true`); a far delivery is not evidence for the borrowed entry; `merged_from` is followed.
+   - T8 `feat/geocache-weekly-audit`: `POST /internal/cache-audit` + Cloud Scheduler job `cache-audit-weekly` (DEPLOYMENT.md, "OSRM road distances" section, next to `osrm-health-0700`). Not created yet.
+   - Not done: T7 (3PL undo for person pin moves, `/geocode-cache/move` for Suggested Pins).
 
 ---
 

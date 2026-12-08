@@ -265,20 +265,23 @@ class CreateOnlyTests(unittest.TestCase):
         self.assertEqual(len(self.col.docs), 1)
         self.assertTrue(doc["verified"])              # not reset
         self.assertEqual(doc["hit_count"], 7)         # not reset
-        self.assertEqual(doc["latitude"], RESULT["latitude"])  # payload refreshed
+        self.assertEqual(doc["latitude"], 1.0)        # verified pin not moved (T1)
+        self.assertEqual(doc["place_id"], RESULT["place_id"])  # metadata refreshed
 
     def test_an_entry_with_the_same_text_under_another_id_is_updated_not_doubled(self):
         addr = "12 MG Road, Bengaluru 560001"
         normalized = geocache.normalize_address(addr)
         self.col.docs["legacyAutoId123"] = {
             "address_normalized": normalized, "verified": True, "hit_count": 4,
+            "latitude": 12.5, "longitude": 77.5,
         }
         geocache.save_to_cache(addr, RESULT, lookup_address=addr)
 
         self.assertEqual(list(self.col.docs), ["legacyAutoId123"])   # no second doc
         self.assertTrue(self.col.docs["legacyAutoId123"]["verified"])
         self.assertEqual(self.col.docs["legacyAutoId123"]["hit_count"], 4)
-        self.assertEqual(self.col.docs["legacyAutoId123"]["latitude"], RESULT["latitude"])
+        self.assertEqual(self.col.docs["legacyAutoId123"]["latitude"], 12.5)   # verified pin kept
+        self.assertEqual(self.col.docs["legacyAutoId123"]["place_id"], RESULT["place_id"])
 
     def test_a_brand_new_address_still_creates_one_unverified_doc(self):
         addr = "77 Park Avenue, Bengaluru 560002"
@@ -291,11 +294,65 @@ class CreateOnlyTests(unittest.TestCase):
     def test_same_place_id_nearby_reuses_one_owner_and_records_variant(self):
         first_address = "12 First Cross, Bengaluru 560001"
         second_address = "12 First Cross Road, Bangalore 560001"
-        first_id = geocache.save_to_cache(first_address, RESULT, lookup_address=first_address)
-        second_id = geocache.save_to_cache(second_address, RESULT, lookup_address=second_address)
+        premise = {**RESULT, "types": ["premise"]}
+        first_id = geocache.save_to_cache(first_address, premise, lookup_address=first_address)
+        second_id = geocache.save_to_cache(second_address, premise, lookup_address=second_address)
 
         self.assertEqual(first_id, second_id)
         self.assertEqual(len(self.col.docs), 1)
         doc = self.col.docs[first_id]
         self.assertIn(geocache.normalize_address(second_address), doc["address_normalized_variants"])
+
+
+class PlaceIdPrecisionTests(unittest.TestCase):
+    """T4 (B2): merge by Google place id only when Google matched the building."""
+
+    FIRST = "Flat 12, Sobha Daffodil, HSR Layout Sector 2, Bengaluru 560102"
+    SECOND = "Sobha Daffodil Apartments, 27th Main, HSR Layout, Bangalore 560102"
+
+    def setUp(self):
+        self.col = FakeCollection()
+        client = type("C", (), {"batch": staticmethod(FakeBatch)})
+        for p in (
+            patch.object(geocache, "_collection", lambda: self.col),
+            patch.object(geocache, "get_fs_client", lambda: client),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _pair(self, first, second, **result):
+        res = {**RESULT, "types": ["premise"], **result}
+        return (geocache.save_to_cache(first, res, lookup_address=first),
+                geocache.save_to_cache(second, res, lookup_address=second))
+
+    def test_premise_result_within_50_m_attaches(self):
+        first_id, second_id = self._pair(self.FIRST, self.SECOND)
+        self.assertEqual(first_id, second_id)
+
+    def test_route_result_with_the_same_place_id_creates_a_new_entry(self):
+        first_id, second_id = self._pair(self.FIRST, self.SECOND, types=["route"])
+        self.assertNotEqual(first_id, second_id)
+
+    def test_sublocality_result_creates_a_new_entry(self):
+        first_id, second_id = self._pair(
+            self.FIRST, self.SECOND, types=["sublocality_level_1", "political"])
+        self.assertNotEqual(first_id, second_id)
+
+    def test_partial_match_creates_a_new_entry(self):
+        first_id, second_id = self._pair(self.FIRST, self.SECOND, partial_match=True)
+        self.assertNotEqual(first_id, second_id)
+
+    def test_street_address_needs_a_street_number(self):
+        a, b = self._pair(self.FIRST, self.SECOND, types=["street_address"])
+        self.assertNotEqual(a, b)
+        self.col.docs.clear()
+        a, b = self._pair(self.FIRST, self.SECOND, types=["street_address"], street_number="27")
+        self.assertEqual(a, b)
+
+    def test_door_numbers_12_and_14_create_a_new_entry(self):
+        first_id, second_id = self._pair(
+            "12 Rose Garden Road, Jayanagar, Bengaluru 560041",
+            "14 Rose Garden Road, Jayanagar, Bangalore 560041",
+        )
+        self.assertNotEqual(first_id, second_id)
 
