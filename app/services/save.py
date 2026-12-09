@@ -501,18 +501,33 @@ def _new_drs_cache_counts(drs_no):
     }
 
 
+# Where an automated pin came from. A plain acceptance keeps the one the
+# preview reported (it is sent back with the save), so "accepted, not moved"
+# never hides whether the pin was Google's, the saved pin's or the DRS memo's.
+_AUTOMATED_SOURCES = {
+    codes.SOURCE_PLACES, codes.SOURCE_PLACES_RETRY,
+    codes.SOURCE_CACHE_EXACT, codes.SOURCE_CACHE_FUZZY,
+    codes.SOURCE_MEMO, codes.SOURCE_MEMO_CORRECTED,
+}
+
+
 def _confirmed_classification(confirmed):
     """(resolution, source) for an executive/admin-confirmed location.
 
       corrected=True                -> KNOWN_GOOD, "confirmed" (or "admin")
-      corrected=False + resolution  -> that resolution, "preview"
+      corrected=False + resolution  -> that resolution; source stays the
+                                       preview's own (places, cache_exact, ...)
                                        (an accepted MULTI_CANDIDATE stays doubtful)
+      corrected=False, no usable source sent -> "preview" (older app builds)
       corrected=False, none sent    -> CONFIDENT, "preview" (older app builds)
     """
-    if (confirmed.source or "").strip() == codes.SOURCE_ADMIN:
+    sent_source = (confirmed.source or "").strip()
+    if sent_source == codes.SOURCE_ADMIN:
         source = codes.SOURCE_ADMIN
     elif confirmed.corrected:
         source = codes.SOURCE_CONFIRMED
+    elif sent_source in _AUTOMATED_SOURCES:
+        source = sent_source
     else:
         source = codes.SOURCE_PREVIEW
     if confirmed.corrected:
@@ -704,6 +719,10 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                 if geocode_result is not accepted_pin:
                     # Reconcile swapped in a stronger (executive) memo pin.
                     resolution = codes.KNOWN_GOOD
+                    if source in _AUTOMATED_SOURCES:
+                        # The saved pin is now the memo's, not the one the
+                        # preview showed, so say so.
+                        source = codes.SOURCE_MEMO
                 # Feed this spelling into geocode_cache too - same as the
                 # auto-geocode path already does (see _geocode's step 4 and
                 # _memo_hit) - so a confirmed/corrected save also teaches the
