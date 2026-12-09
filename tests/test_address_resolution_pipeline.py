@@ -174,6 +174,30 @@ class ConfirmedLocationTests(unittest.TestCase):
         _, rows, _ = run_save([_Doc("C1")], use_v2=True, confirmed=self.conf())
         self.assertEqual(triple(rows["C1"]), ("success", "CONFIDENT", "preview"))
 
+    def test_accepted_keeps_the_previews_own_source(self):
+        for sent in ("places", "places_retry", "cache_exact", "cache_fuzzy", "memo"):
+            _, rows, _ = run_save([_Doc("C1")], use_v2=True,
+                                  confirmed=self.conf(resolution="CONFIDENT", source=sent))
+            self.assertEqual(triple(rows["C1"]), ("success", "CONFIDENT", sent))
+
+    def test_accepted_ignores_a_source_that_is_not_an_automated_one(self):
+        for sent in ("confirmed", "nonsense", ""):
+            _, rows, _ = run_save([_Doc("C1")], use_v2=True,
+                                  confirmed=self.conf(resolution="CONFIDENT", source=sent))
+            self.assertEqual(triple(rows["C1"]), ("success", "CONFIDENT", "preview"))
+
+    def test_moved_pin_is_confirmed_even_if_a_preview_source_was_sent(self):
+        _, rows, _ = run_save([_Doc("C1")], use_v2=True,
+                              confirmed=self.conf(corrected=True, overriddenBy="EXEC1",
+                                                  source="places"))
+        self.assertEqual(triple(rows["C1"]), ("success", "KNOWN_GOOD", "confirmed"))
+
+    def test_reconcile_swap_relabels_an_automated_source_as_memo(self):
+        _, rows, _ = run_save([_Doc("C1")], use_v2=True,
+                              confirmed=self.conf(resolution="CONFIDENT", source="places"),
+                              reconcile=lambda *_a, **_k: (pin(), "entry1"))
+        self.assertEqual(triple(rows["C1"]), ("success", "KNOWN_GOOD", "memo"))
+
     def test_corrected_is_known_good_confirmed_or_admin(self):
         _, rows, _ = run_save([_Doc("C1")], use_v2=True,
                               confirmed=self.conf(corrected=True, overriddenBy="EXEC1",
