@@ -135,10 +135,17 @@ class CacheTierTests(unittest.TestCase):
         _, rows, _ = run_save([_Doc("C1")], use_v2=True, cache=(pin(), "fuzzy_hit"))
         self.assertEqual(triple(rows["C1"]), ("success", "KNOWN_GOOD", "cache_fuzzy"))
 
-    def test_verified_hit_in_another_pincode_is_mismatch(self):
-        _, rows, _ = run_save([_Doc("C1")], use_v2=True,
-                              cache=(pin("560037", False), "exact_hit"))
-        self.assertEqual(triple(rows["C1"]), ("needs_review", "PINCODE_MISMATCH", "cache_exact"))
+    def test_verified_hit_with_different_pincode_skips_review(self):
+        for outcome, source in (("exact_hit", "cache_exact"), ("fuzzy_hit", "cache_fuzzy")):
+            for use_v2 in (True, False):
+                with self.subTest(outcome=outcome, use_v2=use_v2):
+                    _, rows, mocks = run_save([_Doc("C1")], use_v2=use_v2,
+                                               cache=(pin("560037", False), outcome))
+                    row = rows["C1"]
+                    self.assertEqual(triple(row), ("success", "KNOWN_GOOD", source))
+                    self.assertIsNone(row["exception_flag"])
+                    mocks["classified"].assert_not_called()
+                    mocks["legacy"].assert_not_called()
 
     def test_cache_owner_id_is_published_to_the_routing_document(self):
         _, _rows, mocks = run_save(
@@ -175,10 +182,17 @@ class ConfirmedLocationTests(unittest.TestCase):
         self.assertEqual(triple(rows["C1"]), ("success", "CONFIDENT", "preview"))
 
     def test_accepted_keeps_the_previews_own_source(self):
-        for sent in ("places", "places_retry", "cache_exact", "cache_fuzzy", "memo"):
+        for sent in ("places", "places_retry", "memo"):
             _, rows, _ = run_save([_Doc("C1")], use_v2=True,
                                   confirmed=self.conf(resolution="CONFIDENT", source=sent))
             self.assertEqual(triple(rows["C1"]), ("success", "CONFIDENT", sent))
+
+    def test_accepted_cache_pin_skips_review_from_an_older_preview(self):
+        for source, resolution in (("cache_exact", "PINCODE_MISMATCH"), ("cache_fuzzy", "MULTI_CANDIDATE")):
+            _, rows, _ = run_save([_Doc("C1")], use_v2=True,
+                                  confirmed=self.conf(resolution=resolution, source=source))
+            self.assertEqual(triple(rows["C1"]), ("success", "KNOWN_GOOD", source))
+            self.assertIsNone(rows["C1"]["exception_flag"])
 
     def test_accepted_ignores_a_source_that_is_not_an_automated_one(self):
         for sent in ("confirmed", "nonsense", ""):
@@ -261,6 +275,14 @@ class MemoTierTests(unittest.TestCase):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_verified_fuzzy_cache_preview_skips_pincode_review(self):
+        with patch.object(save_mod, "get_cached_geocode_with_outcome",
+                          return_value=(pin("560037", False), "fuzzy_hit")):
+            out = save_mod.preview_geocode("Asha", ADDRESS)
+        self.assertEqual((out["status"], out["resolution"], out["source"]),
+                         ("success", "KNOWN_GOOD", "cache_fuzzy"))
+        self.assertIsNone(out["exception_flag"])
+
     def test_success_returns_resolution_source_pincode(self):
         with patch.object(save_mod, "_use_v2", return_value=True), \
              patch.object(save_mod, "_geocode",

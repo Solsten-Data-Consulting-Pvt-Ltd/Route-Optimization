@@ -256,7 +256,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
     (resolution, source)) — the 5th value classifies every tier:
 
       1 memo, corrected entry  KNOWN_GOOD                      memo_corrected
-      2 verified cache         KNOWN_GOOD / PINCODE_MISMATCH   cache_exact / cache_fuzzy
+      2 verified cache         KNOWN_GOOD                     cache_exact / cache_fuzzy
       3 memo, any entry        KNOWN_GOOD (exec/cache entry),  memo
                                CONFIDENT / PINCODE_MISMATCH (api entry)
       4 Places (+ v2 retry)    classify_places()               places / places_retry
@@ -318,7 +318,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
         if cache_id:
             cached["_cache_id"] = cache_id
         return cached, None, None, cache_outcome, (
-            _pincode_resolution(cached, codes.KNOWN_GOOD), source,
+            codes.KNOWN_GOOD, source,
         )
 
     # 3. Same place already resolved earlier in this DRS.
@@ -473,7 +473,7 @@ def preview_geocode(receiver_name, receiver_address, drs_id=None, consignment_id
         "latitude": geocode_result["latitude"],
         "longitude": geocode_result["longitude"],
         "formatted_address": geocode_result.get("formatted_address"),
-        "exception_flag": derive_exception_flag(geocode_result),
+        "exception_flag": None if resolution == codes.KNOWN_GOOD else derive_exception_flag(geocode_result),
         "resolution": resolution or codes.CONFIDENT,
         "source": source,
         "pincode": geocode_result.get("pincode"),
@@ -515,6 +515,7 @@ def _confirmed_classification(confirmed):
     """(resolution, source) for an executive/admin-confirmed location.
 
       corrected=True                -> KNOWN_GOOD, "confirmed" (or "admin")
+      accepted verified cache pin   -> KNOWN_GOOD, original cache source
       corrected=False + resolution  -> that resolution; source stays the
                                        preview's own (places, cache_exact, ...)
                                        (an accepted MULTI_CANDIDATE stays doubtful)
@@ -530,7 +531,7 @@ def _confirmed_classification(confirmed):
         source = sent_source
     else:
         source = codes.SOURCE_PREVIEW
-    if confirmed.corrected:
+    if confirmed.corrected or source in (codes.SOURCE_CACHE_EXACT, codes.SOURCE_CACHE_FUZZY):
         return codes.KNOWN_GOOD, source
     sent = (confirmed.resolution or "").strip()
     if sent in codes.RESOLUTIONS and sent not in codes.FAILED_RESOLUTIONS:
@@ -818,7 +819,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                 "owned": False,
             }
 
-        exception_flag = derive_exception_flag(geocode_result)
+        exception_flag = None if resolution == codes.KNOWN_GOOD else derive_exception_flag(geocode_result)
         if use_v2:
             if resolution == codes.PINCODE_MISMATCH:
                 exception_flag = "PINCODE_MISMATCH"
