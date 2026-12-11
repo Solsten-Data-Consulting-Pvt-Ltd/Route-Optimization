@@ -2,6 +2,9 @@
 
 import logging
 from collections import defaultdict
+from types import SimpleNamespace
+
+import pygeohash as pgh
 
 from app.db import feature_flags
 from app.db.routing_runs import record_routing_run
@@ -18,6 +21,7 @@ from app.db.firestore import (
     upsert_routing_from_sorting,
 )
 from app.services.tsp import solve_route_order
+from app.services.delivery_pin_groups import prepare_sorting_groups, routing_group
 
 logger = logging.getLogger(__name__)
 
@@ -193,14 +197,24 @@ def compute_groups_and_sequence(rows, drs_no, start_meta, use_road=False, stats_
         stats_out["planned_from"] = (
             f"last_completed:{restart_point.get('consignmentId')}" if restart_point else "hub")
 
+    # Solve one node per confirmed delivery visit, then give each parcel
+    # its own numbered slot in the normal driver workflow.
+    visits = {}
+    for row in usable_pending:
+        group_id = getattr(row, "delivery_group_id", None)
+        key = (group_id, row.latitude, row.longitude) if group_id else row.consignmentId
+        visits.setdefault(key, []).append(row)
+    visit_members = {members[0].consignmentId: members for members in visits.values()}
+    waypoints = [members[0] for members in visits.values()]
+
     # Road distances (featureFlags/roadDistanceRouting): the 11 -> 12 -> 13
     # case, where 12 looks close in a straight line but is far by road.
     matrix = None
     if use_road:
-        matrix = _road_matrix(solve_lat, solve_lon, usable_pending,
+        matrix = _road_matrix(solve_lat, solve_lon, waypoints,
                               stats_out if stats_out is not None else {})
-    ordered_pending = solve_route_order(solve_lat, solve_lon, usable_pending,
-                                        distance_matrix_m=matrix)
+    ordered_visits = solve_route_order(solve_lat, solve_lon, waypoints, distance_matrix_m=matrix)
+    ordered_pending = [row for visit in ordered_visits for row in visit_members[visit.consignmentId]]
 
     # Slots not held by a delivered parcel, in ascending order.
     remaining_slots = [s for s in range(1, total_slots + 1) if s not in occupied_slots]
@@ -235,7 +249,29 @@ def compute_groups_and_sequence(rows, drs_no, start_meta, use_road=False, stats_
     return updates
 
 
-def run_sorting_pipeline(drs_no):
+def _rows_with_delivery_groups(rows, routing, statuses):
+    result = []
+    for row in rows:
+        data = dict(row.items())
+        cid = row.consignmentId
+        current_status = statuses.get(cid)
+        if current_status:
+            data["status"] = current_status
+        group = routing_group(routing.get(cid) or {})
+        if group:
+            lat, lon = group["latitude"], group["longitude"]
+            data.update(
+                latitude=lat,
+                longitude=lon,
+                delivery_group_id=group["id"],
+                geohash_exact_loc=pgh.encode(lat, lon, precision=8),
+                geohash_locality_loc=pgh.encode(lat, lon, precision=5),
+            )
+        result.append(SimpleNamespace(**data))
+    return result
+
+
+def run_sorting_pipeline(drs_no, drs_id=None):
     start_meta = get_drs_starting_point(drs_no)
     # Heal a DRS that already has duplicate rows for one consignment (they each
     # claim a stop number). Best-effort: the fetch below ignores duplicates too.
@@ -250,6 +286,10 @@ def run_sorting_pipeline(drs_no):
             "optimized_count": 0,
             "message": f"No active consignments found in BQ for DRS {drs_no}.",
         }
+
+    if drs_id:
+        routing, statuses = prepare_sorting_groups(drs_id, drs_no)
+        rows = _rows_with_delivery_groups(rows, routing, statuses)
 
     use_road = _road_distance_enabled()
     road_stats = {}

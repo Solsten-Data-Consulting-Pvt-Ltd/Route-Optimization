@@ -50,6 +50,16 @@ class SaveConsignmentsRequest(BaseModel):
 
 class RunSortingRequest(BaseModel):
     drsno: Optional[str] = Field(default=None)
+    drsId: Optional[str] = Field(default=None, max_length=150, pattern=r"^[^/]+$")
+
+
+class DeliveryPinGroupRequest(BaseModel):
+    drsId: str = Field(min_length=1, max_length=150, pattern=r"^[^/]+$")
+
+
+class ApplyDeliveryPinGroupRequest(DeliveryPinGroupRequest):
+    reviewId: str = Field(pattern=r"^[0-9a-f]{24}$")
+    pinId: str = Field(min_length=1, max_length=150)
 
 
 class DeliveryLocation(BaseModel):
