@@ -3,10 +3,16 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from app.schemas import RunSortingRequest
+from app.schemas import ApplyDeliveryPinGroupRequest, DeliveryPinGroupRequest, RunSortingRequest
+from app.services.delivery_pin_groups import (
+    GroupingUnavailable,
+    StaleGrouping,
+    apply_split_pin,
+    preview_split_pins,
+)
 from app.services.sorting import run_sorting_pipeline
 
 logger = logging.getLogger(__name__)
@@ -31,7 +37,7 @@ def run_sorting(
     logger.info("run_sorting STARTED for DRS %s at %s", drs_no, starting_time.isoformat())
 
     try:
-        result = run_sorting_pipeline(drs_no)
+        result = run_sorting_pipeline(drs_no, drs_id=payload.drsId) if payload.drsId else run_sorting_pipeline(drs_no)
         ending_time = datetime.now(timezone.utc)
         duration_seconds = round(time.perf_counter() - start_perf, 3)
         logger.info("run_sorting COMPLETED for DRS %s | duration=%ss | %s", drs_no, duration_seconds, result)
@@ -58,3 +64,22 @@ def run_sorting(
                 "duration_seconds": duration_seconds,
             },
         )
+
+
+@router.post("/delivery-pin-groups/review")
+def review_delivery_pins(payload: DeliveryPinGroupRequest):
+    try:
+        return {"groups": preview_split_pins(payload.drsId)}
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@router.post("/delivery-pin-groups/apply")
+def group_delivery_pins(payload: ApplyDeliveryPinGroupRequest):
+    try:
+        apply_split_pin(payload.drsId, payload.reviewId, payload.pinId)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (StaleGrouping, GroupingUnavailable) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "ok"}

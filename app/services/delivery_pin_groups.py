@@ -1,0 +1,420 @@
+"""DRS-only delivery visits. Geocodes and shared cache entries are inputs."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from hashlib import sha256
+from itertools import combinations
+import json
+import math
+import re
+
+from google.cloud import firestore
+from google.cloud.firestore_v1.base_query import FieldFilter
+from rapidfuzz import fuzz
+
+from app.db.clients import get_fs_client
+from app.db.firestore import CONSIGNMENTS_COLLECTION, ROUTING_COLLECTION
+from app.db.geocache import normalize_address
+from app.services.address_match import (
+    GENERIC_WORDS,
+    consignment_match_info,
+    door_numbers,
+    drs_match,
+    extract_pincode,
+    loose_key,
+    match_key,
+)
+from app.services.tsp import haversine_distance
+
+PENDING = {"Pending", "In_Transit", "Out_For_Delivery"}
+LEGAL_SUFFIX = re.compile(r"\b(?:pvt|private|limited|ltd|llp)\b", re.I)
+ENTRANCE = re.compile(r"\b(?:gate|entrance)\s+(?:no\.?\s*)?(\d+[a-z]?|[a-z]\b)", re.I)
+ATTACHED_BUILDING_NUMBER = re.compile(r"\b([a-z]{2,})(?=\d+/\d)", re.I)
+MAX_REVIEW_SPREAD_KM = 0.3
+RESET_ROUTE_GEOMETRY = {
+    "routeGeometry": None,
+    "routeDistanceMeters": None,
+    "routeDurationSeconds": None,
+    "routeGeometryComputedAt": None,
+    "routeGeometryStopCount": None,
+}
+
+
+class GroupingUnavailable(Exception):
+    pass
+
+
+class StaleGrouping(Exception):
+    pass
+
+
+def _point(row):
+    lat, lon = row.get("latitude"), row.get("longitude")
+    if (
+        not isinstance(lat, (int, float)) or not isinstance(lon, (int, float))
+        or not math.isfinite(lat) or not math.isfinite(lon)
+        or abs(lat) > 90 or abs(lon) > 180 or (lat, lon) == (0, 0)
+    ):
+        return None
+    return lat, lon
+
+
+def routing_group(routing):
+    """Ignore an old grouping after a parcel is reassigned or re-geocoded."""
+    group = routing.get("deliveryPinGroup") or {}
+    if (
+        group.get("id") and group.get("drsId") == routing.get("drsId")
+        and group.get("baseLatitude") == routing.get("latitude")
+        and group.get("baseLongitude") == routing.get("longitude")
+        and group.get("baseAddress") == routing.get("receiverAddress")
+        and group.get("baseOverrideAt") == routing.get("overriddenAt")
+        and _point(group)
+    ):
+        return group
+    return None
+
+
+def _business(address):
+    first = address.split(",", 1)[0]
+    suffix = LEGAL_SUFFIX.search(first)
+    return match_key(first[:suffix.start()] if suffix else first)
+
+
+@dataclass
+class Stop:
+    routing: dict
+    match: dict
+    business: str
+    entrances: set
+    site_numbers: set
+    memo_ids: set
+    group: dict | None
+    point: tuple
+
+    @property
+    def id(self):
+        return self.routing["consignmentId"]
+
+    @property
+    def sequence(self):
+        return self.routing.get("planned_sequence_order") or None
+
+
+def _stop(routing, consignment, memo_ids):
+    if (
+        routing.get("is_active") is False or not _point(routing)
+        or consignment.get("status", "Pending") not in PENDING
+        or consignment.get("deliveryLocation") or consignment.get("released")
+    ):
+        return None
+    receiver = dict(consignment.get("receiver") or {})
+    receiver["address"] = receiver.get("address") or routing.get("receiverAddress") or ""
+    match = consignment_match_info(receiver)
+    if not match["match_key"]:
+        return None
+    match["match_key"] = ATTACHED_BUILDING_NUMBER.sub(r"\1 ", match["match_key"])
+    address = match["match_address"]
+    full_address = receiver.get("fullAddress") or address
+    group = routing_group(routing)
+    return Stop(
+        routing, match, _business(address), set(ENTRANCE.findall(full_address.lower())),
+        door_numbers(loose_key(match["match_key"])), memo_ids, group, _point(group or routing),
+    )
+
+
+def _relationship(a, b):
+    """0 for distinct, 1 for review, 2 for a clear same-place match."""
+    pa, pb = a.match["pincode"], b.match["pincode"]
+    if (pa and pb and pa != pb) or (a.entrances != b.entrances and a.entrances and b.entrances):
+        return 0
+    na, nb = a.site_numbers, b.site_numbers
+    if na and nb and not (na <= nb or nb <= na):
+        return 0
+    # A shared street address or building number can cover unrelated tenants.
+    same_business = (
+        a.business == b.business
+        and len(set(a.business.split()) - GENERIC_WORDS) >= 2
+    )
+    # Longer first clauses can include a landmark or the OCR'd building name.
+    includes_business = (
+        len(a.business.split()) >= 2 and len(b.business.split()) >= 2
+        and (a.business.startswith(b.business + " ") or b.business.startswith(a.business + " "))
+    )
+    if a.group and b.group and a.group["id"] == b.group["id"] and a.point == b.point:
+        return 2
+    shared_memo = bool(a.memo_ids & b.memo_ids)
+    if a.business and b.business and a.business != b.business and not includes_business and not shared_memo:
+        return 0
+    match = drs_match(a.match, b.match)
+    same_site = bool(na & nb) or match == "exact" or shared_memo
+    if match and same_site and (same_business or includes_business or shared_memo or match == "phone"):
+        return 2 if a.entrances == b.entrances else 1
+    if (
+        (same_business or includes_business or shared_memo)
+        and pa and pa == pb
+        and (match or fuzz.token_set_ratio(a.match["match_key"], b.match["match_key"]) >= 75)
+        and haversine_distance(*a.point, *b.point) <= MAX_REVIEW_SPREAD_KM
+    ):
+        return 1
+    return 0
+
+
+def _clusters(stops):
+    """Only accept a candidate if it matches every existing member.
+
+    A vague label must never join two conflicting addresses transitively.
+    """
+    clusters = []
+    for stop in sorted(stops, key=lambda s: (
+        not s.entrances, not s.site_numbers, s.sequence or math.inf, s.id,
+    )):
+        matches = [(index, [_relationship(stop, other) for other in group])
+                   for index, group in enumerate(clusters)]
+        choices = [(min(scores), index) for index, scores in matches if all(scores)]
+        strongest = max((score for score, _ in choices), default=0)
+        equally_likely = [index for score, index in choices if score == strongest]
+        if len(equally_likely) != 1:
+            clusters.append([stop])
+        else:
+            clusters[equally_likely[0]].append(stop)
+    return [
+        sorted(group, key=lambda s: (s.sequence or math.inf, s.id))
+        for group in clusters if len(group) > 1
+    ]
+
+
+def _point_key(point):
+    return tuple(round(value, 6) for value in point)
+
+
+def _by_pin(stops):
+    pins = defaultdict(list)
+    for stop in stops:
+        pins[_point_key(stop.point)].append(stop)
+    return pins
+
+
+def _key(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def _pin_choices(stops):
+    return [
+        {
+            "id": members[0].id,
+            "latitude": members[0].point[0],
+            "longitude": members[0].point[1],
+            "sequenceOrder": members[0].sequence,
+            "parcelCount": len(members),
+            "consignmentIds": [member.id for member in members],
+        }
+        for members in _by_pin(stops).values()
+    ]
+
+
+def _review(stops):
+    return {
+        "id": _key(sorted((s.id, s.point, s.match["match_key"], s.match["pincode"],
+                           sorted(s.entrances), s.group and s.group["id"]) for s in stops)),
+        "label": stops[0].match["match_address"].split(",", 1)[0],
+        "parcelCount": len(stops),
+        "pins": _pin_choices(stops),
+    }
+
+
+def _verified_pins(stops, cache):
+    addresses = {normalize_address(s.match["match_address"]) for s in stops}
+    ids = {s.routing.get("geocode_cache_id") for s in stops}
+    points = {}
+    for cache_id, entry in cache.items():
+        if not entry.get("verified") or not _point(entry):
+            continue
+        primary = entry.get("address_normalized")
+        spellings = {primary, *(entry.get("address_normalized_variants") or [])}
+        if addresses.isdisjoint(spellings):
+            continue
+        label = entry.get("address_raw") or primary or ""
+        pincode = extract_pincode(label)
+        entrances = set(ENTRANCE.findall(label.lower()))
+        numbers = door_numbers(loose_key(match_key(ATTACHED_BUILDING_NUMBER.sub(r"\1 ", label))))
+        if any(
+            (pincode and s.match["pincode"] and pincode != s.match["pincode"])
+            or entrances != s.entrances
+            or (numbers and s.site_numbers and not (numbers <= s.site_numbers or s.site_numbers <= numbers))
+            for s in stops
+        ):
+            continue
+        # A fuzzy loan may have added a label as a variant to another site.
+        # Its primary label needs to fit this cluster as well.
+        if primary not in addresses and (
+            cache_id not in ids or not any(
+                _business(label) == s.business for s in stops if s.business
+            )
+        ):
+            continue
+        points[_point_key(_point(entry))] = _point(entry)
+    return list(points.values())
+
+
+def _automatic_pin(stops, cache):
+    pins = _by_pin(stops)
+    if not all(_relationship(a, b) == 2 for a, b in combinations(stops, 2)):
+        return None
+
+    prior = {s.group["id"]: s.point for s in stops if s.group}
+    if len(prior) == 1:
+        point = next(iter(prior.values()))
+        if any(not s.group and s.routing.get("locationOverridden") and s.point != point for s in stops):
+            return None
+        return point
+    if len(prior) > 1:
+        return None
+
+    verified = _verified_pins(stops, cache)
+    if len(verified) == 1:
+        return verified[0]
+    if len(verified) > 1:
+        return None
+    if len(pins) == 1:
+        return stops[0].point
+
+    majority = max(pins.values(), key=len)
+    people = {
+        s.routing["overriddenBy"] for s in majority
+        if s.routing.get("locationOverridden") and s.routing.get("overriddenBy")
+    }
+    if len(majority) * 2 > len(stops) and len(people) >= 2:
+        return majority[0].point
+    return None
+
+
+def _write_group(tx, refs, stops, point):
+    old_ids = {s.group["id"] for s in stops if s.group}
+    group_id = next(iter(old_ids)) if len(old_ids) == 1 else _key(sorted(s.id for s in stops))
+    for stop in stops:
+        raw = stop.routing
+        group = {
+            "id": group_id,
+            "drsId": raw["drsId"],
+            "latitude": point[0],
+            "longitude": point[1],
+            "baseLatitude": raw["latitude"],
+            "baseLongitude": raw["longitude"],
+            "baseAddress": raw.get("receiverAddress"),
+            "baseOverrideAt": raw.get("overriddenAt"),
+        }
+        if stop.group != group:
+            tx.update(refs[stop.id], {"deliveryPinGroup": group})
+        stop.routing["deliveryPinGroup"] = group
+    return any(stop.point != point for stop in stops)
+
+
+def _where(collection, field, op, value):
+    return collection.where(filter=FieldFilter(field, op, value))
+
+
+def _sheet(client, drs_id, tx):
+    ref = client.collection("drs_sheets").document(drs_id)
+    snap = ref.get(transaction=tx)
+    if not snap.exists:
+        raise LookupError("DRS sheet not found.")
+    return ref, snap.to_dict()
+
+
+def _closed(sheet):
+    return sheet.get("routingStatus") == "COMPLETED" or sheet.get("status") == "completed"
+
+
+def _load(client, drs_id, tx=None):
+    refs, routing, consignments, members = {}, {}, {}, defaultdict(set)
+    for doc in _where(client.collection(ROUTING_COLLECTION), "drsId", "==", drs_id).get(transaction=tx):
+        row = doc.to_dict()
+        if row.get("consignmentId") == doc.id:
+            refs[doc.id] = doc.reference
+            routing[doc.id] = row
+    for doc in _where(client.collection(CONSIGNMENTS_COLLECTION), "drsId", "==", drs_id).get(transaction=tx):
+        data = doc.to_dict()
+        consignments[data.get("consignmentId") or doc.id] = data
+    memo = client.collection("drs_address_memo").document(drs_id).get(transaction=tx)
+    for memo_id, entry in (memo.to_dict() or {}).get("entries", {}).items():
+        for cid in entry.get("consignment_ids") or []:
+            members[cid].add(memo_id)
+    stops = [_stop(row, consignments[cid], members[cid])
+             for cid, row in routing.items() if cid in consignments]
+    statuses = {cid: con.get("status") for cid, con in consignments.items()}
+    return refs, routing, statuses, _clusters([s for s in stops if s])
+
+
+def _cache_for_clusters(client, clusters, tx):
+    """Read the shared cache without recording a hit or learning a spelling."""
+    cache = client.collection("geocode_cache")
+    stops = [s for group in clusters for s in group]
+    ids = {s.routing.get("geocode_cache_id") for s in stops}
+    refs = [cache.document(cid) for cid in sorted(ids - {None, ""})]
+    entries = {doc.id: doc.to_dict() for doc in client.get_all(refs, transaction=tx)
+               if doc.exists} if refs else {}
+    addresses = sorted({normalize_address(s.match["match_address"]) for s in stops} - {""})
+    for offset in range(0, len(addresses), 30):
+        values = addresses[offset:offset + 30]
+        for field, op in (("address_normalized", "in"), ("address_normalized_variants", "array_contains_any")):
+            for doc in _where(cache, field, op, values).get(transaction=tx):
+                entries[doc.id] = doc.to_dict()
+    return entries
+
+
+def prepare_sorting_groups(drs_id, drs_no):
+    """Apply clear matches and return the same route pins to the sorter."""
+    client = get_fs_client()
+
+    @firestore.transactional
+    def prepare(tx):
+        drs_ref, sheet = _sheet(client, drs_id, tx)
+        if sheet.get("drsNo") != drs_no or _closed(sheet):
+            raise GroupingUnavailable("This DRS cannot be optimized.")
+        refs, routing, statuses, clusters = _load(client, drs_id, tx)
+        # Resolved groups don’t need another global-cache lookup.
+        new = [group for group in clusters if not any(s.group for s in group)
+               and all(_relationship(a, b) == 2 for a, b in combinations(group, 2))]
+        cache = _cache_for_clusters(client, new, tx)
+        pins_changed = False
+        for group in clusters:
+            point = _automatic_pin(group, cache)
+            if point:
+                pins_changed = _write_group(tx, refs, group, point) or pins_changed
+        if pins_changed:
+            tx.update(drs_ref, RESET_ROUTE_GEOMETRY)
+        return routing, statuses
+
+    return prepare(client.transaction())
+
+
+def preview_split_pins(drs_id):
+    client = get_fs_client()
+    _, sheet = _sheet(client, drs_id, None)
+    if _closed(sheet) or sheet.get("routingStatus") == "OPTIMIZING":
+        return []
+    _, _, _, groups = _load(client, drs_id)
+    return [_review(group) for group in groups if len(_by_pin(group)) > 1]
+
+
+def apply_split_pin(drs_id, review_id, pin_id):
+    """Accept only a pin from a still-current review of pending parcels."""
+    client = get_fs_client()
+
+    @firestore.transactional
+    def apply(tx):
+        drs_ref, sheet = _sheet(client, drs_id, tx)
+        if _closed(sheet) or sheet.get("routingStatus") == "OPTIMIZING":
+            raise GroupingUnavailable("This DRS is closed or being optimized.")
+        refs, _, _, groups = _load(client, drs_id, tx)
+        for group in groups:
+            if len(_by_pin(group)) < 2 or _review(group)["id"] != review_id:
+                continue
+            pin = next((p for p in _pin_choices(group) if p["id"] == pin_id), None)
+            if pin:
+                _write_group(tx, refs, group, (pin["latitude"], pin["longitude"]))
+                tx.update(drs_ref, RESET_ROUTE_GEOMETRY)
+                return
+        raise StaleGrouping("These pins changed. Review the current pins and try again.")
+
+    apply(client.transaction())
