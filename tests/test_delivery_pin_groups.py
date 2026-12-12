@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -33,6 +34,43 @@ def stop(seq, point, address=SHAHI, status="In_Transit", entrance="", actor=None
 
 
 class DeliveryPinGroupTest(unittest.TestCase):
+    def test_nearby_pincode_conflict_offers_review_with_majority_suggestion(self):
+        conflicting = SHAHI.replace("560102", "560103")
+        common = [stop(23, PIN_3), stop(24, PIN_3)]
+        other_pin = stop(22, PIN_13, conflicting)
+        groups = grouping._clusters([other_pin, *common])
+        self.assertEqual([[s.sequence for s in group] for group in groups], [[22, 23, 24]])
+        review = grouping._review(groups[0])
+        self.assertTrue(review["pincodeMismatch"])
+        self.assertEqual(review["recommendedPinId"], "23")
+        self.assertIsNone(grouping._automatic_pin(groups[0], {}))
+        self.assertFalse(grouping._clusters([common[0], stop(26, PIN_23, conflicting)]))
+        different_number = conflicting.replace("18/2A", "23/4")
+        self.assertFalse(grouping._clusters([common[0], stop(26, PIN_13, different_number)]))
+        different_business = conflicting.replace("Shahi Exports", "Medibgnd Enterprises")
+        self.assertFalse(grouping._clusters([common[0], stop(26, PIN_13, different_business)]))
+        gate_one = stop(23, PIN_3, entrance=SHAHI + " Gate 1")
+        gate_two = stop(22, PIN_13, conflicting, entrance=conflicting + " Gate 2")
+        self.assertFalse(grouping._clusters([gate_one, gate_two]))
+
+    def test_conflicting_pincodes_require_two_current_independent_confirmations(self):
+        conflicting = SHAHI.replace("560102", "560103")
+        group = [stop(23, PIN_3), stop(24, PIN_3), stop(25, PIN_3), stop(22, PIN_13, conflicting)]
+        pin_saved = "2026-12-12T04:20:00+00:00"
+        for member in group[:2]:
+            member.routing.update(locationOverridden=True, overriddenAt=pin_saved)
+
+        def event(actor, *, minute=21, point=PIN_3):
+            return {
+                "source": "pin_confirmed", "adminId": actor,
+                "timestamp": datetime(2026, 12, 12, 4, minute, tzinfo=timezone.utc),
+                "toLatitude": point[0], "toLongitude": point[1],
+            }
+        histories = {"23": [event("a")], "24": [event("a"), event("b", minute=19), event("b", point=PIN_13)]}
+        self.assertIsNone(grouping._automatic_pin(group, {}, histories))
+        histories["24"].append(event("b"))
+        self.assertEqual(grouping._automatic_pin(group, {}, histories), PIN_3)
+
     def test_unique_verified_address_wins_over_larger_unverified_pin(self):
         stops = [stop(i, PIN_3) for i in range(1, 11)] + [stop(13, PIN_13)]
         cache = {"entry": {"verified": True, "address_normalized": grouping.normalize_address(SHAHI),
@@ -62,7 +100,9 @@ class DeliveryPinGroupTest(unittest.TestCase):
             self.assertIsNone(stop(3, PIN_3, status=status))
 
     def test_selection_after_sod_persists_only_routing_plan_and_rejects_stale_review(self):
-        group = [stop(3, PIN_3), stop(13, PIN_13), stop(23, PIN_23)]
+        conflicting = SHAHI.replace("560102", "560103")
+        group = [stop(3, PIN_3), stop(13, PIN_13, conflicting), stop(23, PIN_3)]
+        self.assertEqual(grouping._clusters(group), [group])
         review = grouping._review(group)
         refs = {s.id: "route-" + s.id for s in group}
         routing = {s.id: s.routing for s in group}
@@ -87,6 +127,13 @@ class DeliveryPinGroupTest(unittest.TestCase):
         visits = [grouping.routing_group(row) for row in routing.values()]
         self.assertEqual({grouping._point(visit) for visit in visits}, {PIN_13})
         self.assertEqual(len({visit["id"] for visit in visits}), 1)
+        self.assertIn("560103", routing["13"]["receiverAddress"])
+        refreshed = [
+            grouping._stop(row, {"receiver": {"address": row["receiverAddress"]}}, set())
+            for row in routing.values()
+        ]
+        self.assertEqual(len(grouping._clusters(refreshed)), 1)
+        self.assertEqual(len(grouping._by_pin(refreshed)), 1)
         routing["3"]["latitude"] = PIN_23[0]
         self.assertIsNone(grouping.routing_group(routing["3"]))
 
