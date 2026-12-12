@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 from itertools import combinations
 import json
@@ -31,6 +32,7 @@ LEGAL_SUFFIX = re.compile(r"\b(?:pvt|private|limited|ltd|llp)\b", re.I)
 ENTRANCE = re.compile(r"\b(?:gate|entrance)\s+(?:no\.?\s*)?(\d+[a-z]?|[a-z]\b)", re.I)
 ATTACHED_BUILDING_NUMBER = re.compile(r"\b([a-z]{2,})(?=\d+/\d)", re.I)
 MAX_REVIEW_SPREAD_KM = 0.3
+MAX_PINCODE_REVIEW_SPREAD_KM = 0.05
 RESET_ROUTE_GEOMETRY = {
     "routeGeometry": None,
     "routeDistanceMeters": None,
@@ -125,7 +127,7 @@ def _stop(routing, consignment, memo_ids):
 def _relationship(a, b):
     """0 for distinct, 1 for review, 2 for a clear same-place match."""
     pa, pb = a.match["pincode"], b.match["pincode"]
-    if (pa and pb and pa != pb) or (a.entrances != b.entrances and a.entrances and b.entrances):
+    if a.entrances != b.entrances and a.entrances and b.entrances:
         return 0
     na, nb = a.site_numbers, b.site_numbers
     if na and nb and not (na <= nb or nb <= na):
@@ -142,6 +144,11 @@ def _relationship(a, b):
     )
     if a.group and b.group and a.group["id"] == b.group["id"] and a.point == b.point:
         return 2
+    # Nearby pins for the same named business can be reviewed despite an
+    # inconsistent PIN code. Explicit conflicts in gate or building number
+    # still keep parcels separate.
+    if pa and pb and pa != pb:
+        return int(same_business and haversine_distance(*a.point, *b.point) <= MAX_PINCODE_REVIEW_SPREAD_KM)
     shared_memo = bool(a.memo_ids & b.memo_ids)
     if a.business and b.business and a.business != b.business and not includes_business and not shared_memo:
         return 0
@@ -164,8 +171,12 @@ def _clusters(stops):
 
     A vague label must never join two conflicting addresses transitively.
     """
-    clusters = []
-    for stop in sorted(stops, key=lambda s: (
+    saved = defaultdict(list)
+    for stop in stops:
+        if stop.group:
+            saved[(stop.group["id"], stop.point)].append(stop)
+    clusters = list(saved.values())
+    for stop in sorted((s for s in stops if not s.group), key=lambda s: (
         not s.entrances, not s.site_numbers, s.sequence or math.inf, s.id,
     )):
         matches = [(index, [_relationship(stop, other) for other in group])
@@ -177,6 +188,20 @@ def _clusters(stops):
             clusters.append([stop])
         else:
             clusters[equally_likely[0]].append(stop)
+
+    # A parcel may have tied during address clustering. If a unique PIN-code
+    # review already offers its exact pin, include it when every address fits.
+    split_reviews = [
+        group for group in clusters if _has_pincode_conflict(group) and len(_by_pin(group)) > 1
+    ]
+    for single in (group for group in clusters if len(group) == 1 and not group[0].group):
+        stop = single[0]
+        choices = [group for group in split_reviews
+                   if _point_key(stop.point) in _by_pin(group)
+                   and all(_relationship(stop, other) for other in group)]
+        if len(choices) == 1:
+            choices[0].append(single.pop())
+
     return [
         sorted(group, key=lambda s: (s.sequence or math.inf, s.id))
         for group in clusters if len(group) > 1
@@ -192,6 +217,18 @@ def _by_pin(stops):
     for stop in stops:
         pins[_point_key(stop.point)].append(stop)
     return pins
+
+
+def _has_pincode_conflict(stops):
+    return len({s.match["pincode"] for s in stops if s.match["pincode"]}) > 1
+
+
+def _majority_on_split_pin(stops):
+    pins = _by_pin(stops)
+    if len(pins) < 2:
+        return []
+    majority = max(pins.values(), key=len)
+    return majority if len(majority) * 2 > len(stops) else []
 
 
 def _key(value):
@@ -213,12 +250,17 @@ def _pin_choices(stops):
 
 
 def _review(stops):
+    pins = _pin_choices(stops)
+    pincode_mismatch = _has_pincode_conflict(stops)
+    majority = _majority_on_split_pin(stops) if pincode_mismatch else []
     return {
         "id": _key(sorted((s.id, s.point, s.match["match_key"], s.match["pincode"],
                            sorted(s.entrances), s.group and s.group["id"]) for s in stops)),
         "label": stops[0].match["match_address"].split(",", 1)[0],
         "parcelCount": len(stops),
-        "pins": _pin_choices(stops),
+        "pins": pins,
+        "pincodeMismatch": pincode_mismatch,
+        "recommendedPinId": majority[0].id if majority else None,
     }
 
 
@@ -256,8 +298,48 @@ def _verified_pins(stops, cache):
     return list(points.values())
 
 
-def _automatic_pin(stops, cache):
+def _timestamp(value):
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, datetime) and value.tzinfo is not None else None
+
+
+def _current_pin_confirmers(stop, history):
+    routing = stop.routing
+    if not routing.get("locationOverridden") or _point(routing) != stop.point:
+        return set()
+    people = {routing["overriddenBy"]} if routing.get("overriddenBy") else set()
+    saved_at = _timestamp(routing.get("overriddenAt"))
+    for event in history:
+        actor = event.get("adminId") or event.get("executiveId")
+        recorded_at = _timestamp(event.get("timestamp"))
+        if (actor and saved_at and recorded_at and recorded_at >= saved_at
+                and event.get("source") == "pin_confirmed"
+                and (event.get("toLatitude"), event.get("toLongitude")) == stop.point):
+            people.add(actor)
+    return people
+
+
+def _confirmed_majority_pin(stops, histories):
+    majority = _majority_on_split_pin(stops)
+    people = set().union(*(_current_pin_confirmers(s, histories.get(s.id, ())) for s in majority))
+    return majority[0].point if len(people) >= 2 else None
+
+
+def _automatic_pin(stops, cache, histories=None):
+    histories = histories or {}
     pins = _by_pin(stops)
+    if _has_pincode_conflict(stops):
+        if (len({s.business for s in stops}) != 1
+                or len({frozenset(s.entrances) for s in stops}) != 1
+                or not all(_relationship(a, b) for a, b in combinations(stops, 2))):
+            return None
+        point = _confirmed_majority_pin(stops, histories)
+        # Preserve a previous choice if the new majority points elsewhere.
+        return point if all(not s.group or s.point == point for s in stops) else None
     if not all(_relationship(a, b) == 2 for a, b in combinations(stops, 2)):
         return None
 
@@ -278,14 +360,7 @@ def _automatic_pin(stops, cache):
     if len(pins) == 1:
         return stops[0].point
 
-    majority = max(pins.values(), key=len)
-    people = {
-        s.routing["overriddenBy"] for s in majority
-        if s.routing.get("locationOverridden") and s.routing.get("overriddenBy")
-    }
-    if len(majority) * 2 > len(stops) and len(people) >= 2:
-        return majority[0].point
-    return None
+    return _confirmed_majority_pin(stops, histories)
 
 
 def _write_group(tx, refs, stops, point):
@@ -362,6 +437,20 @@ def _cache_for_clusters(client, clusters, tx):
     return entries
 
 
+def _confirmation_history(client, clusters, tx):
+    history = client.collection("consignments_activity_history")
+    refs = [
+        history.document(s.id) for group in clusters for s in _majority_on_split_pin(group)
+        if s.routing.get("locationOverridden") and s.routing.get("overriddenAt")
+        and _point(s.routing) == s.point
+    ]
+    return {
+        doc.id: (doc.to_dict() or {}).get("activities") or []
+        for doc in client.get_all(refs, field_paths=["activities"], transaction=tx)
+        if doc.exists
+    } if refs else {}
+
+
 def prepare_sorting_groups(drs_id, drs_no):
     """Apply clear matches and return the same route pins to the sorter."""
     client = get_fs_client()
@@ -374,11 +463,13 @@ def prepare_sorting_groups(drs_id, drs_no):
         refs, routing, statuses, clusters = _load(client, drs_id, tx)
         # Resolved groups don’t need another global-cache lookup.
         new = [group for group in clusters if not any(s.group for s in group)
+               and not _has_pincode_conflict(group)
                and all(_relationship(a, b) == 2 for a, b in combinations(group, 2))]
         cache = _cache_for_clusters(client, new, tx)
+        histories = _confirmation_history(client, clusters, tx)
         pins_changed = False
         for group in clusters:
-            point = _automatic_pin(group, cache)
+            point = _automatic_pin(group, cache, histories)
             if point:
                 pins_changed = _write_group(tx, refs, group, point) or pins_changed
         if pins_changed:
