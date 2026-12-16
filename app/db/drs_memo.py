@@ -13,7 +13,7 @@ Storage: ONE Firestore document per DRS,
           <entry_id>: {
             latitude, longitude, ...          same fields as geocode_cache
             match:  {match_address, match_key, phones, pincode, locality_words}
-            source: exec_corrected | exec_accepted | global_cache | api
+            source: exec_corrected | exec_accepted_cache | exec_accepted | global_cache | api
             variants:        [receiver.address strings that used this pin]
             consignment_ids: [...]
           }
@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 
 SOURCE_EXEC_CORRECTED = "exec_corrected"
 SOURCE_EXEC_ACCEPTED = "exec_accepted"
+# An executive accepted a pin the preview served from a VERIFIED cache entry.
+# Outranks an accepted Places pin, so the first Google guess of a DRS cannot
+# replace a verified pin for the same place.
+SOURCE_EXEC_ACCEPTED_CACHE = "exec_accepted_cache"
 SOURCE_GLOBAL_CACHE = "global_cache"
 SOURCE_API = "api"
 
@@ -49,7 +53,8 @@ _SOURCE_PRIORITY = {
     SOURCE_API: 0,
     SOURCE_GLOBAL_CACHE: 1,
     SOURCE_EXEC_ACCEPTED: 2,
-    SOURCE_EXEC_CORRECTED: 3,
+    SOURCE_EXEC_ACCEPTED_CACHE: 3,
+    SOURCE_EXEC_CORRECTED: 4,
 }
 _REASON_RANK = {"phone": 0, "exact": 1, "contained": 2, "fuzzy": 3}
 

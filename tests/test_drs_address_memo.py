@@ -486,6 +486,69 @@ class PipelineScenarioTests(unittest.TestCase):
         self.assertEqual((merged[0]["latitude"], merged[0]["longitude"]), (12.5, 77.5))
         self.assertEqual((merged[1]["latitude"], merged[1]["longitude"]), (13.1, 77.8))
 
+    def _save_accepted(self, store, cid, recv, lat, lng, source):
+        """One save run where the executive accepted a previewed pin."""
+        docs = [_Doc(cid, recv)]
+        conf = {cid: ConfirmedLocation(latitude=lat, longitude=lng, corrected=False,
+                                       source=source, resolution=codes.KNOWN_GOOD)}
+        with patch.object(drs_memo, "_doc", side_effect=store.doc), \
+             patch.object(save_mod, "get_consignments_by_id", return_value=(docs, [])), \
+             patch.object(save_mod, "get_cached_geocode_with_outcome", return_value=(None, "miss")), \
+             patch.object(save_mod, "places_search_address", side_effect=fake_places), \
+             patch.object(save_mod, "save_to_cache") as cache_save, \
+             patch.object(save_mod, "merge_routing_rows") as merge, \
+             patch.object(save_mod, "fetch_rows_by_consignment_drs_pairs", return_value=[]), \
+             patch.object(save_mod, "deactivate_stale_routing_rows"), \
+             patch.object(save_mod, "upsert_consignments_routing"), \
+             patch.object(save_mod, "write_drs_cache_metrics"):
+            save_mod.save_consignments_pipeline([cid], confirmed_locations=conf)
+        row = {r["consignmentId"]: r for r in merge.call_args.args[0]}[cid]
+        return (row["latitude"], row["longitude"]), cache_save
+
+    def test_accepted_cache_pin_beats_an_earlier_accepted_google_pin(self):
+        # Regression (DHRD10269): the first parcel of a place was a Google pin,
+        # accepted. Later parcels accepted the verified cache pin, but the
+        # save kept the first (tied) pin, so they all moved off the cache pin.
+        store = FakeMemoStore()
+        google, cache = (12.9417, 77.6234), (12.9411, 77.6249)
+        self._save_accepted(store, "L1", LIKHITHA_1, *google, source=codes.SOURCE_PLACES)
+        second, _ = self._save_accepted(store, "L2", LIKHITHA_2, *cache,
+                                        source=codes.SOURCE_CACHE_EXACT)
+        third, _ = self._save_accepted(store, "L3", LIKHITHA_2, *google,
+                                       source=codes.SOURCE_PLACES)
+        self.assertEqual(second, cache)
+        self.assertEqual(third, cache)
+
+    def test_accepted_cache_pin_does_not_beat_a_correction(self):
+        store = FakeMemoStore()
+        docs = [_Doc("L1", LIKHITHA_1)]
+        conf = {"L1": ConfirmedLocation(latitude=12.5, longitude=77.5, corrected=True,
+                                        overriddenBy="EXEC1")}
+        with patch.object(drs_memo, "_doc", side_effect=store.doc), \
+             patch.object(save_mod, "get_consignments_by_id", return_value=(docs, [])), \
+             patch.object(save_mod, "get_cached_geocode_with_outcome", return_value=(None, "miss")), \
+             patch.object(save_mod, "places_search_address", side_effect=fake_places), \
+             patch.object(save_mod, "save_to_cache"), \
+             patch.object(save_mod, "merge_routing_rows"), \
+             patch.object(save_mod, "fetch_rows_by_consignment_drs_pairs", return_value=[]), \
+             patch.object(save_mod, "deactivate_stale_routing_rows"), \
+             patch.object(save_mod, "upsert_consignments_routing"), \
+             patch.object(save_mod, "write_drs_cache_metrics"):
+            save_mod.save_consignments_pipeline(["L1"], confirmed_locations=conf)
+        pin, _ = self._save_accepted(store, "L2", LIKHITHA_2, 12.9411, 77.6249,
+                                     source=codes.SOURCE_CACHE_EXACT)
+        self.assertEqual(pin, (12.5, 77.5))
+
+    def test_cache_gets_the_plain_accepted_source(self):
+        # The memo ranks an accepted cache pin separately, but the global
+        # cache keeps its existing "exec_accepted" source.
+        store = FakeMemoStore()
+        _, cache_save = self._save_accepted(store, "L1", LIKHITHA_1, 12.9411, 77.6249,
+                                            source=codes.SOURCE_CACHE_EXACT)
+        self.assertTrue(cache_save.called)
+        for call in cache_save.call_args_list:
+            self.assertEqual(call.kwargs.get("source"), drs_memo.SOURCE_EXEC_ACCEPTED)
+
 
 class PreviewContextTests(unittest.TestCase):
     def test_consignment_id_supplies_phone_and_drs(self):
