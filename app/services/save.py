@@ -186,7 +186,8 @@ def _safe(fn, *args, **kwargs):
 
 
 _MEMO_KNOWN_GOOD_SOURCES = {
-    drs_memo.SOURCE_EXEC_CORRECTED, drs_memo.SOURCE_EXEC_ACCEPTED, drs_memo.SOURCE_GLOBAL_CACHE,
+    drs_memo.SOURCE_EXEC_CORRECTED, drs_memo.SOURCE_EXEC_ACCEPTED_CACHE,
+    drs_memo.SOURCE_EXEC_ACCEPTED, drs_memo.SOURCE_GLOBAL_CACHE,
 }
 
 
@@ -706,6 +707,16 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                 drs_memo.SOURCE_EXEC_CORRECTED if confirmed.corrected
                 else drs_memo.SOURCE_EXEC_ACCEPTED
             )
+            # An accepted pin that the preview served from the verified cache
+            # ranks above an accepted Places pin in the memo, so an earlier
+            # Google guess for this place cannot replace it. The global cache
+            # itself still gets `confirmed_source` (unchanged).
+            memo_source = (
+                drs_memo.SOURCE_EXEC_ACCEPTED_CACHE
+                if not confirmed.corrected
+                and source in (codes.SOURCE_CACHE_EXACT, codes.SOURCE_CACHE_FUZZY)
+                else confirmed_source
+            )
             # Building names on the label, so a new spelling of a known
             # building joins its cache entry (save_to_cache, B12).
             confirmed_names = address_match_names(_components_of(receiver), receiver_address)
@@ -713,7 +724,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             if memo_drs_id:
                 geocode_result, _memo_entry_id = _safe(
                     drs_memo.reconcile, memo_drs_id, match_info, geocode_result,
-                    confirmed_source,
+                    memo_source,
                     lookup_address=receiver_address or None,
                     consignment_id=consignment_id,
                 ) or (geocode_result, None)
