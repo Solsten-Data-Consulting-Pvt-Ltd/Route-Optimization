@@ -4,11 +4,16 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 from app.schemas import (
+    DuplicatePairsRequest,
+    MatchReviewAddressesRequest,
+    ReviewPinsRequest,
+    ApplyReviewPinsRequest,
     GeocodeCacheConfirmRequest,
     GeocodeCacheCorrectRequest,
     GeocodeCacheRestoreRequest,
 )
-from app.services import cache_verify
+from app.services import cache_verify, review_pins
+from app.services.delivery_pin_groups import match_review_addresses, match_saved_pin_pairs
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -17,11 +22,33 @@ router = APIRouter()
 def _run(operation):
     try:
         return operation()
+    except review_pins.Changed:
+        return JSONResponse(status_code=409, content={"message": "Saved pins changed. Refresh the preview."})
     except (LookupError, ValueError) as exc:
         return JSONResponse(status_code=404, content={"status": "error", "message": str(exc)})
     except Exception as exc:
         logger.exception("geocode cache operation failed")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
+
+
+@router.post("/address-review/match")
+def match_addresses(payload: MatchReviewAddressesRequest):
+    return {"groups": match_review_addresses(payload.addresses)}
+
+
+@router.post("/address-review/duplicate-pairs")
+def check_duplicate_pairs(payload: DuplicatePairsRequest):
+    return {"matches": match_saved_pin_pairs(payload.pairs)}
+
+
+@router.post("/address-review/preview")
+def preview_pins(payload: ReviewPinsRequest):
+    return _run(lambda: review_pins.preview(payload))
+
+
+@router.post("/address-review/apply")
+def apply_pins(payload: ApplyReviewPinsRequest):
+    return _run(lambda: review_pins.apply(payload))
 
 
 @router.post("/geocode-cache/confirm")

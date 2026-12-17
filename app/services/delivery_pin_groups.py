@@ -14,7 +14,7 @@ from rapidfuzz import fuzz
 
 from app.db.clients import get_fs_client
 from app.db.firestore import CONSIGNMENTS_COLLECTION, ROUTING_COLLECTION
-from app.db.geocache import nearby_verified_entries, normalize_address
+from app.db.geocache import nearby_verified_entries, normalize_address, safe_cache_similarity
 from app.services.address_match import (
     GENERIC_WORDS,
     consignment_match_info,
@@ -23,12 +23,19 @@ from app.services.address_match import (
     extract_pincode,
     loose_key,
     match_key,
+    name_match_words,
+    name_words_in_text,
 )
 from app.services.tsp import haversine_distance
 
 PENDING = {"Pending", "In_Transit", "Out_For_Delivery"}
 LEGAL_SUFFIX = re.compile(r"\b(?:pvt|private|limited|ltd|llp)\b", re.I)
-ENTRANCE = re.compile(r"\b(?:gate|entrance)\s+(?:no\.?\s*)?(\d+[a-z]?|[a-z]\b)", re.I)
+NUMBER_PREFIX = r"(?=\b|\d)\s*(?:no\.?\s*)?[-:#]?\s*"
+ENTRANCE = re.compile(r"\b(?:gate|entrance)" + NUMBER_PREFIX + r"(\d+[a-z]?|[a-z]\d*)\b", re.I)
+UNIT_NUMBER = re.compile(r"\bunit" + NUMBER_PREFIX + r"(\d+(?:\s*-?\s*[a-z])?|[a-z]\d*)\b", re.I)
+BUILDING_NUMBER = re.compile(
+    r"\b(?:building|plot|block|door|site)" + NUMBER_PREFIX + r"(\d+(?:/\d+)?[a-z]?|[a-z]\d*)\b", re.I
+)
 ATTACHED_BUILDING_NUMBER = re.compile(r"\b([a-z]{2,})(?=\d+/\d)", re.I)
 MAX_REVIEW_SPREAD_KM = 0.3
 MAX_PINCODE_REVIEW_SPREAD_KM = 0.05
@@ -111,6 +118,10 @@ def _stop(routing, consignment, memo_ids):
         return None
     receiver = dict(consignment.get("receiver") or {})
     receiver["address"] = receiver.get("address") or routing.get("receiverAddress") or ""
+    return _address_stop(receiver, routing, memo_ids)
+
+
+def _address_stop(receiver, routing, memo_ids):
     match = consignment_match_info(receiver)
     if not match["match_key"]:
         return None
@@ -124,12 +135,26 @@ def _stop(routing, consignment, memo_ids):
     )
 
 
-def _relationship(a, b):
+def _units(address):
+    return {re.sub(r"[-\s]", "", unit.lower()) for unit in UNIT_NUMBER.findall(address)}
+
+
+def _relationship(a, b, *, review_addresses=False):
     """0 for distinct, 1 for review, 2 for a clear same-place match."""
     pa, pb = a.match["pincode"], b.match["pincode"]
+    if review_addresses and (not pa or pa != pb):
+        return 0
     if a.entrances != b.entrances and a.entrances and b.entrances:
         return 0
     na, nb = a.site_numbers, b.site_numbers
+    if review_addresses:
+        units_a, units_b = _units(a.address), _units(b.address)
+        if units_a and units_b and units_a != units_b:
+            return 0
+        # "Unit 17A" and "Plot 18/2A" identify different levels of a site.
+        # Compare plot numbers separately, and require consent for missing units.
+        na = na - {loose_key(unit) for unit in units_a}
+        nb = nb - {loose_key(unit) for unit in units_b}
     if na and nb and not (na <= nb or nb <= na):
         return 0
     # A shared street address or building number can cover unrelated tenants.
@@ -151,19 +176,121 @@ def _relationship(a, b):
         return int(same_business and haversine_distance(*a.point, *b.point) <= MAX_PINCODE_REVIEW_SPREAD_KM)
     shared_memo = bool(a.memo_ids & b.memo_ids)
     if a.business and b.business and a.business != b.business and not includes_business and not shared_memo:
+        if review_addresses:
+            # OCR may have misspelled the company. Apply both cache checks
+            # before even suggesting that two differently named labels belong together.
+            left, right = name_match_words(a.business), name_match_words(b.business)
+            if (min(len(left), len(right)) >= 2
+                    and name_words_in_text(left, b.business) and name_words_in_text(right, a.business)
+                    and safe_cache_similarity(normalize_address(a.match["match_address"]),
+                                              normalize_address(b.match["match_address"]))):
+                return 1
         return 0
     match = drs_match(a.match, b.match)
     same_site = bool(na & nb) or match == "exact" or shared_memo
+    if review_addresses:
+        same_site = (same_site or bool(units_a & units_b)) and units_a == units_b
     if match and same_site and (same_business or includes_business or shared_memo or match == "phone"):
         return 2 if a.entrances == b.entrances else 1
     if (
         (same_business or includes_business or shared_memo)
         and pa and pa == pb
         and (match or fuzz.token_set_ratio(a.match["match_key"], b.match["match_key"]) >= 75)
-        and haversine_distance(*a.point, *b.point) <= MAX_REVIEW_SPREAD_KM
+        and (review_addresses or haversine_distance(*a.point, *b.point) <= MAX_REVIEW_SPREAD_KM)
     ):
         return 1
     return 0
+
+
+def _review_stop(index, address, full_address, pincode):
+    receiver = {"address": address, "fullAddress": full_address,
+                "addressComponents": {"postal_code": pincode}}
+    stop = _address_stop(receiver, {"consignmentId": index}, set())
+    if stop:
+        # The geocoding address can omit the plot number from the original label.
+        full_key = ATTACHED_BUILDING_NUMBER.sub(r"\1 ", match_key(stop.address))
+        stop.site_numbers.update(door_numbers(loose_key(full_key)))
+        stop.entrances.update(ENTRANCE.findall(address.lower()))
+    return stop
+
+
+def _saved_plot_numbers(text):
+    # Keep trailing letters for merges. The DRS lookup can tolerate a missing
+    # letter in OCR, but two known plots like 18/2A and 18/2B are distinct.
+    text = UNIT_NUMBER.sub(" ", ENTRANCE.sub(" ", text))
+    return door_numbers(ATTACHED_BUILDING_NUMBER.sub(r"\1 ", match_key(text)))
+
+
+def _saved_pin_match(left, right):
+    # Saved pins have no delivery GPS evidence. A common street or identical
+    # cleaned cache key must never hide a different gate, unit or plot.
+    if left.pincode and right.pincode and left.pincode != right.pincode:
+        return "different"
+    incomplete = left.pincode != right.pincode
+    for extract in (ENTRANCE.findall, _units, BUILDING_NUMBER.findall, _saved_plot_numbers):
+        # Check the original label independently so a shared cleaned address
+        # cannot mask a conflict. Also check legacy records with only a key.
+        for source in ("address", "normalized"):
+            a = set(extract(getattr(left, source).lower()))
+            b = set(extract(getattr(right, source).lower()))
+            if a and b and a != b:
+                if extract != _saved_plot_numbers or not (a <= b or b <= a):
+                    return "different"
+            incomplete |= a != b
+    a, b = (_review_stop(i, label.address, label.address, label.pincode)
+            for i, label in enumerate((left, right)))
+    if not a or not b:
+        return "possible" if left.normalized == right.normalized else "different"
+    # Preserve older exact copies without postal codes. A missing detail on
+    # just one label needs review, even if both normalized strings are equal.
+    if a.match["match_key"] == b.match["match_key"]:
+        return "possible" if incomplete else "strong"
+    score = _relationship(a, b, review_addresses=True)
+    if score == 2 and not incomplete:
+        return "strong"
+    if score or (left.normalized == right.normalized and not (left.pincode and right.pincode)):
+        return "possible"
+    return "different"
+
+
+def match_saved_pin_pairs(pairs):
+    return [_saved_pin_match(left, right) for left, right in pairs]
+
+
+def match_review_addresses(labels):
+    """Group distinct labels without reading or teaching the cache.
+
+    The report and the save handler enforce both pairwise GPS limits separately.
+    First form unambiguous strong groups, then offer weaker groups for opt-in.
+    No match can bridge two incompatible buildings.
+    """
+    by_pincode = defaultdict(list)
+    for index, label in enumerate(labels):
+        stop = _review_stop(index, label.address, label.fullAddress, label.pincode)
+        if not stop:
+            continue
+        by_pincode[label.pincode].append(stop)
+
+    def combine(units, minimum):
+        groups = []
+        for unit in units:
+            choices = [group for group in groups if all(
+                _relationship(a, b, review_addresses=True) >= minimum for a in unit for b in group
+            )]
+            if len(choices) == 1:
+                choices[0].extend(unit)
+            else:
+                groups.append(list(unit))
+        return groups
+
+    result = []
+    for stops in by_pincode.values():
+        strong = combine([[stop] for stop in stops], 2)
+        core = {stop.id: group[0].id for group in strong for stop in group}
+        for group in combine(sorted(strong, key=len, reverse=True), 1):
+            if len(group) > 1:
+                result.append({"members": [s.id for s in group], "strong": [core[s.id] for s in group]})
+    return result
 
 
 def _clusters(stops, editing=False):

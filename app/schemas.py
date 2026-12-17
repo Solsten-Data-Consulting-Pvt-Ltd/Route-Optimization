@@ -89,6 +89,40 @@ class RelocateDeliveryPinRequest(EditDeliveryPinGroupRequest):
     sourcePinId: str = Field(min_length=1, max_length=150)
 
 
+class ReviewAddress(BaseModel):
+    address: str = Field(min_length=1)
+    fullAddress: str
+    pincode: str = Field(pattern=r"^[1-9][0-9]{5}$")
+
+
+class MatchReviewAddressesRequest(BaseModel):
+    addresses: list[ReviewAddress] = Field(min_length=2, max_length=500)
+
+
+class SavedPinLabel(BaseModel):
+    address: str = Field(min_length=1)
+    normalized: str = Field(min_length=1)
+    pincode: str = ""
+
+
+class DuplicatePairsRequest(BaseModel):
+    pairs: list[tuple[SavedPinLabel, SavedPinLabel]] = Field(min_length=1, max_length=250)
+
+
+class ReviewDelivery(DeliveryLocation):
+    consignmentId: str = Field(min_length=1, max_length=150, pattern=r"^[^/]+$")
+
+
+class ReviewPinsRequest(BaseModel):
+    deliveries: list[ReviewDelivery] = Field(min_length=2)
+    correction: DeliveryLocation | None = None
+
+
+class ApplyReviewPinsRequest(ReviewPinsRequest):
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    actor: str = Field(min_length=1)
+
+
 class GeocodeCacheConfirmRequest(BaseModel):
     consignmentId: str = Field(min_length=1)
     deliveryLocation: DeliveryLocation
