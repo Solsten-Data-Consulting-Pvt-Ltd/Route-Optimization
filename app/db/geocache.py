@@ -425,6 +425,12 @@ def _is_safe_fuzzy_match(incoming: str, cached: str) -> bool:
     return not building_name_conflict(incoming_key, cached_key)
 
 
+def safe_cache_similarity(left: str, right: str) -> bool:
+    """Read-only pair comparison with the same cutoff and guards as cache lookup."""
+    return (fuzz.token_sort_ratio(left, right, processor=utils.default_process) >= GEOCODE_CACHE_FUZZY_THRESHOLD
+            and _is_safe_fuzzy_match(left, right))
+
+
 def _fuzzy_lookup(normalized: str):
     entries = _verified_entries()
     if not entries:

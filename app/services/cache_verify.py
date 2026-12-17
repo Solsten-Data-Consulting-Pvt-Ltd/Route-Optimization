@@ -256,14 +256,17 @@ def _detach_foreign_owner(cache_id, address):
     invalidate_snapshot()
 
 
-def _resolve_owner(consignment_id):
+def _resolve_owner(consignment_id, *, read_only=False):
     """(cache_id, entry, routing, consignment) or no owner.
 
     The resolution order is deliberately stable: routing's explicit owner,
     address text/variants, then the same-DRS memo group.
     """
-    routing = _routing(consignment_id)
-    consignment = _consignment(consignment_id)
+    return _owner_for_records(consignment_id, _routing(consignment_id), _consignment(consignment_id),
+                              read_only=read_only)
+
+
+def _owner_for_records(consignment_id, routing, consignment, *, read_only, owners=None):
     receiver = consignment.get("receiver") or {}
     address = receiver.get("address") or routing.get("receiverAddress") or ""
 
@@ -271,15 +274,18 @@ def _resolve_owner(consignment_id):
     if cache_id:
         # B10: an entry merged into another (3PL merge tool, 8 Dec clean-up)
         # is gone; its keeper lists the old id in merged_from.
-        hit = get_cache_entry(cache_id) or find_merged_keeper(cache_id)
+        hit = owners.get(cache_id) if owners is not None else get_cache_entry(cache_id)
+        hit = hit or find_merged_keeper(cache_id)
         if hit and _names_other_building(hit[1], address):
-            _detach_foreign_owner(hit[0], address)
+            if not read_only:
+                _detach_foreign_owner(hit[0], address)
         elif hit:
             return *hit, routing, consignment
 
     hit = find_cache_entry(normalize_address(address))
     if hit and _names_other_building(hit[1], address):
-        _detach_foreign_owner(hit[0], address)
+        if not read_only:
+            _detach_foreign_owner(hit[0], address)
     elif hit:
         return *hit, routing, consignment
 
@@ -339,6 +345,19 @@ def confirm(consignment_id, delivery_location, actor):
         raise LookupError("No geocode cache entry is linked to this consignment.")
 
     previous = _cache_previous(cache_id, entry, consignment_id=consignment_id)
+    update, summary = confirmation_update(entry, routing, consignment, delivery_location, actor)
+    get_fs_client().collection("geocode_cache").document(cache_id).update(update)
+    set_routing_cache_metadata({consignment_id: {"cache_id": cache_id, "person_corrected": False}})
+    # Existing memo siblings identify the same physical place, so retain the
+    # pre-Phase-3 group behavior once repeat delivery evidence is sufficient.
+    group = entry.get("drs_memo_group")
+    if update.get("verified") and group:
+        verify_cache_group(group, actor)
+    invalidate_snapshot()
+    return {"id": cache_id, "previous": previous, **summary}
+
+
+def confirmation_update(entry, routing, consignment, delivery_location, actor):
     observations = _normalise_observations(entry.get("observations"))
     accuracy = delivery_location.get("accuracy")
     drs_id = _drs_id(routing, consignment)
@@ -416,17 +435,7 @@ def confirm(consignment_id, delivery_location, actor):
             "last_confirmed_at": firestore.SERVER_TIMESTAMP,
             "confirm_count": firestore.Increment(1),
         })
-    get_fs_client().collection("geocode_cache").document(cache_id).update(update)
-    set_routing_cache_metadata({consignment_id: {"cache_id": cache_id, "person_corrected": False}})
-    # Existing memo siblings identify the same physical place, so retain the
-    # pre-Phase-3 group behavior once repeat delivery evidence is sufficient.
-    group = entry.get("drs_memo_group")
-    if verify and group:
-        verify_cache_group(group, actor)
-    invalidate_snapshot()
-    return {
-        "id": cache_id,
-        "previous": previous,
+    return update, {
         "visitCount": visits,
         "verified": verify or (was_verified and not unverify),
         "observationAccepted": accepted and bool(drs_id),
@@ -458,6 +467,20 @@ def _own_entry_for_borrowed(cache_id, routing, consignment, latitude, longitude)
     return own_id, hit[1], True
 
 
+def correction_update(latitude, longitude, actor):
+    return {
+        "latitude": float(latitude),
+        "longitude": float(longitude),
+        "verified": True,
+        "verified_by": actor,
+        "verified_at": firestore.SERVER_TIMESTAMP,
+        "source": "verified",
+        "suggested_pin": firestore.DELETE_FIELD,
+        "expire_at": firestore.DELETE_FIELD,
+        "updated_at": firestore.SERVER_TIMESTAMP,
+    }
+
+
 def correct(consignment_id, latitude, longitude, actor):
     cache_id, entry, routing, consignment = _resolve_owner(consignment_id)
     created = False
@@ -482,17 +505,7 @@ def correct(consignment_id, latitude, longitude, actor):
 
     previous = _cache_previous(cache_id, entry, created=created, consignment_id=consignment_id)
     visits = visit_count(entry)
-    get_fs_client().collection("geocode_cache").document(cache_id).update({
-        "latitude": float(latitude),
-        "longitude": float(longitude),
-        "verified": True,
-        "verified_by": actor,
-        "verified_at": firestore.SERVER_TIMESTAMP,
-        "source": "verified",
-        "suggested_pin": firestore.DELETE_FIELD,
-        "expire_at": firestore.DELETE_FIELD,
-        "updated_at": firestore.SERVER_TIMESTAMP,
-    })
+    get_fs_client().collection("geocode_cache").document(cache_id).update(correction_update(latitude, longitude, actor))
     set_routing_cache_metadata({consignment_id: {
         "cache_id": cache_id, "person_corrected": True,
         **({"owned": True} if owned else {}),

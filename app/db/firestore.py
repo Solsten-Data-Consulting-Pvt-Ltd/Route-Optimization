@@ -284,6 +284,22 @@ def set_routing_candidates(candidates_by_consignment):
     return count
 
 
+def routing_cache_fields(previous, metadata):
+    payload = {"geocode_cache_id": metadata["cache_id"]}
+    previous_source = previous.get("geocode_source")
+    if (
+        (metadata or {}).get("person_corrected")
+        and not previous.get("geocode_source_original")
+        and previous_source in AUTOMATED_GEO_SOURCES
+    ):
+        payload["geocode_source_original"] = previous_source
+    if "owned" in (metadata or {}):
+        # True once a correction gave a fuzzy-served parcel its own entry
+        # (cache_verify.correct); a fresh save resets it.
+        payload["geocode_cache_owned"] = bool(metadata["owned"])
+    return payload
+
+
 def set_routing_cache_metadata(metadata_by_consignment):
     """Set cache ownership without adding BigQuery columns.
 
@@ -306,18 +322,7 @@ def set_routing_cache_metadata(metadata_by_consignment):
         except Exception:
             logger.exception("Could not read routing document %s for cache metadata", consignment_id)
             previous = {}
-        payload = {"geocode_cache_id": cache_id}
-        previous_source = previous.get("geocode_source")
-        if (
-            (metadata or {}).get("person_corrected")
-            and not previous.get("geocode_source_original")
-            and previous_source in AUTOMATED_GEO_SOURCES
-        ):
-            payload["geocode_source_original"] = previous_source
-        if "owned" in (metadata or {}):
-            # True once a correction gave a fuzzy-served parcel its own entry
-            # (cache_verify.correct); a fresh save resets it.
-            payload["geocode_cache_owned"] = bool(metadata["owned"])
+        payload = routing_cache_fields(previous, metadata)
         batch.set(doc_ref, payload, merge=True)
         count += 1
         if count % FIRESTORE_BATCH_SIZE == 0:
