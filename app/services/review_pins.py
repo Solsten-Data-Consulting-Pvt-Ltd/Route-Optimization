@@ -78,7 +78,7 @@ def _target(delivery, correcting, records, owners):
             raise Changed()
         owner, entry = own if own else (cache_key(normalized), None)
     if not owner:
-        raise LookupError("This delivery has no saved pin to confirm.")
+        return None
     return Target(delivery, routing, consignment, owner, entry, borrowed)
 
 
@@ -89,13 +89,16 @@ def _plan(request):
     with ThreadPoolExecutor(max_workers=5) as pool:
         targets = list(pool.map(lambda item: _target(item, request.correction is not None, records, owners),
                                 request.deliveries))
+    missing = [item.consignmentId for item, target in zip(request.deliveries, targets) if target is None]
+    if missing:
+        raise verify.MissingSavedPin(missing)
     pins = {}
     for target in targets:
         entry = target.entry or {}
         pins.setdefault(target.cache_id, {
             "address": entry.get("address_raw") or target.address,
             "latitude": entry.get("latitude"), "longitude": entry.get("longitude"),
-            "creating": target.entry is None,
+            "creating": target.entry is None, "verified": entry.get("verified") is True,
         })
     state = [(target.delivery.model_dump(), target.address, target.cache_id, target.borrowed_from,
               verify._cache_previous(target.cache_id, target.entry), target.entry is None) for target in targets]

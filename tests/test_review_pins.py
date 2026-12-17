@@ -120,6 +120,21 @@ class PinPreviewTest(unittest.TestCase):
             review_pins._commit(tx, client, payload, targets)
         tx.update.assert_not_called()
 
+    def test_missing_links_identify_only_unlinked_deliveries(self):
+        import json
+        from app.routers.cache import preview_pins
+        request = self.request.model_copy(update={"correction": None})
+        def resolve(cid, *args, **kwargs):
+            if cid == "1":
+                return self.records[cid]
+            return None, None, {}, {}
+        with patch.object(cache_verify, "_owner_for_records", side_effect=resolve):
+            response = preview_pins(request)
+        self.assertEqual(response.status_code, 404)
+        result = json.loads(response.body)
+        self.assertEqual(result["code"], "MISSING_SAVED_PIN")
+        self.assertEqual(result["consignmentIds"], ["0", "2"])
+
     def test_145_deliveries_share_one_pin_across_read_batches(self):
         self.patch.stop()
         request = ReviewPinsRequest(

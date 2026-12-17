@@ -24,6 +24,11 @@ def _run(operation):
         return operation()
     except review_pins.Changed:
         return JSONResponse(status_code=409, content={"message": "Saved pins changed. Refresh the preview."})
+    except cache_verify.MissingSavedPin as exc:
+        return JSONResponse(status_code=404, content={
+            "code": "MISSING_SAVED_PIN", "consignmentIds": exc.consignment_ids,
+            "message": "No saved pin is linked to these deliveries.",
+        })
     except (LookupError, ValueError) as exc:
         return JSONResponse(status_code=404, content={"status": "error", "message": str(exc)})
     except Exception as exc:

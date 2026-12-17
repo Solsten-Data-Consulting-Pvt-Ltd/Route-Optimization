@@ -339,10 +339,18 @@ def _pincodes(routing, consignment):
     return sorted(values)
 
 
+class MissingSavedPin(LookupError):
+    """A completed lookup with no pin linked to one or more deliveries."""
+
+    def __init__(self, ids):
+        self.consignment_ids = list(ids)
+        super().__init__("No geocode cache entry is linked to this consignment.")
+
+
 def confirm(consignment_id, delivery_location, actor):
     cache_id, entry, routing, consignment = _resolve_owner(consignment_id)
     if not entry:
-        raise LookupError("No geocode cache entry is linked to this consignment.")
+        raise MissingSavedPin([consignment_id])
 
     previous = _cache_previous(cache_id, entry, consignment_id=consignment_id)
     update, summary = confirmation_update(entry, routing, consignment, delivery_location, actor)
