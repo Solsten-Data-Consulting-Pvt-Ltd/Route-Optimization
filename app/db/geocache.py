@@ -363,6 +363,15 @@ def _verified_entries():
     return entries
 
 
+def nearby_verified_entries(latitude, longitude, radius_meters):
+    matches = []
+    for cache_id, entry in _verified_entries():
+        distance = distance_meters(latitude, longitude, entry.get("latitude"), entry.get("longitude"))
+        if distance is not None and distance <= radius_meters:
+            matches.append((distance, cache_id, entry))
+    return sorted(matches, key=lambda match: (match[0], match[1]))
+
+
 def invalidate_snapshot():
     _snapshot["entries"] = None
     _snapshot["loaded_at"] = 0.0
