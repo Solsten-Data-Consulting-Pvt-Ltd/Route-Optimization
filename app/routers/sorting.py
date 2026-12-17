@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from app.schemas import (
     ApplyDeliveryPinGroupRequest, DeliveryPinGroupRequest, EditDeliveryPinGroupRequest,
-    NearbyVerifiedPinsRequest, RunSortingRequest,
+    NearbyVerifiedPinsRequest, RelocateDeliveryPinRequest, RunSortingRequest,
 )
 from app.services.delivery_pin_groups import (
     GroupingUnavailable,
@@ -108,10 +108,19 @@ def nearby_verified_pins(payload: NearbyVerifiedPinsRequest):
 
 @router.post("/delivery-pin-groups/edit")
 def save_pin_editor(payload: EditDeliveryPinGroupRequest):
+    return _save_pin_editor(payload)
+
+
+@router.post("/delivery-pin-groups/relocate")
+def relocate_pin_editor(payload: RelocateDeliveryPinRequest):
+    return _save_pin_editor(payload, source_pin_id=payload.sourcePinId)
+
+
+def _save_pin_editor(payload: EditDeliveryPinGroupRequest, *, source_pin_id=None):
     try:
         edit_delivery_pin_group(
             payload.drsId, payload.reviewId, pin_id=payload.pinId, verified_id=payload.verifiedCacheId,
-            location=payload.location.model_dump() if payload.location else None,
+            location=payload.location.model_dump() if payload.location else None, source_pin_id=source_pin_id,
         )
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error

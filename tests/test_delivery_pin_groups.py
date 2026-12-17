@@ -113,6 +113,32 @@ class DeliveryPinGroupTest(unittest.TestCase):
             pins = grouping.read_nearby_verified_pins(*PIN_13, 500)
             self.assertEqual([(pin["address"], pin["distanceMeters"]) for pin in pins], [(other, 123)])
 
+    def test_relocating_one_pin_joins_the_exact_target_and_leaves_third_pin_in_place(self):
+        source = [stop(3, PIN_3), stop(4, PIN_3)]
+        target = [stop(13, PIN_13), stop(14, PIN_13)]
+        third = stop(23, PIN_23)
+        members = [*source, *target, third]
+        refs = {s.id: s.id for s in members}
+        client = Mock()
+        tx = client.transaction.return_value
+        with (
+            patch.object(grouping, "get_fs_client", return_value=client),
+            patch.object(grouping.firestore, "transactional", side_effect=lambda callback: callback),
+            patch.object(grouping, "_sheet", return_value=("sheet", {"routingStatus": "IN_EXECUTION"})),
+            patch.object(grouping, "_load", return_value=(refs, {}, {}, [members])),
+        ):
+            review_id = grouping._review(members)["id"]
+            for invalid_source in ("missing", "13"):
+                with self.assertRaises(grouping.StaleGrouping):
+                    grouping.edit_delivery_pin_group("DRS1", review_id, source_pin_id=invalid_source, pin_id="13")
+            tx.update.assert_not_called()
+            grouping.edit_delivery_pin_group("DRS1", review_id, source_pin_id="3", pin_id="13")
+        self.assertEqual([call.args[0] for call in tx.update.call_args_list], ["3", "4", "13", "14", "sheet"])
+        saved_groups = [grouping.routing_group(s.routing) for s in [*source, *target]]
+        self.assertEqual({grouping._point(group) for group in saved_groups}, {PIN_13})
+        self.assertEqual(len({group["id"] for group in saved_groups}), 1)
+        self.assertIsNone(grouping.routing_group(third.routing))
+
     def test_split_review_keeps_nearby_business_and_other_entrance_separate(self):
         compact = SHAHI.replace("AKR ", "AKR")
         other = SHAHI.replace("Shahi Exports Pvt Ltd", "Medibgnd Enterprises Pvt Ltd")

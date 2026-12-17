@@ -500,7 +500,7 @@ def preview_editable_pins(drs_id):
     return sorted(reviews, key=lambda review: (len(review["pins"]) < 2, review["label"].casefold(), review["id"]))
 
 
-def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None, location=None):
+def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None, location=None, source_pin_id=None):
     client = get_fs_client()
 
     @firestore.transactional
@@ -512,13 +512,23 @@ def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None,
         group = next((group for group in groups if _review(group)["id"] == review_id), None)
         if group is None:
             raise StaleGrouping("These parcels changed. Select the current pins and try again.")
+        choices = {pin["id"]: pin for pin in _pin_choices(group)}
+        target = choices.get(pin_id)
+        selected = group
+        if source_pin_id is not None:
+            source = choices.get(source_pin_id)
+            if source is None or source_pin_id == pin_id:
+                raise StaleGrouping("Choose a current source pin and a different destination.")
+            ids = set(source["consignmentIds"])
+            if target:
+                ids.update(target["consignmentIds"])
+            selected = [stop for stop in group if stop.id in ids]
         if pin_id:
-            pin = next((pin for pin in _pin_choices(group) if pin["id"] == pin_id), None)
-            point = _point(pin) if pin else None
+            point = _point(target) if target else None
         elif verified_id:
             doc = client.collection("geocode_cache").document(verified_id).get(transaction=tx)
             entries = {verified_id: doc.to_dict()} if doc.exists else {}
-            match = next(_matching_verified_entries(group, entries), None)
+            match = next(_matching_verified_entries(selected, entries), None)
             point = _point(match[1]) if match else None
             if point != _point(location or {}):
                 raise StaleGrouping("The verified pin changed. Review the current pin and try again.")
@@ -526,7 +536,7 @@ def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None,
             point = _point(location or {})
         if point is None:
             raise StaleGrouping("Choose a valid destination for these parcels.")
-        if _write_group(tx, refs, group, point):
+        if _write_group(tx, refs, selected, point):
             tx.update(drs_ref, RESET_ROUTE_GEOMETRY)
 
     apply(client.transaction())

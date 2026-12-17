@@ -85,6 +85,10 @@ class EditDeliveryPinGroupRequest(DeliveryPinGroupRequest):
         return self
 
 
+class RelocateDeliveryPinRequest(EditDeliveryPinGroupRequest):
+    sourcePinId: str = Field(min_length=1, max_length=150)
+
+
 class GeocodeCacheConfirmRequest(BaseModel):
     consignmentId: str = Field(min_length=1)
     deliveryLocation: DeliveryLocation
