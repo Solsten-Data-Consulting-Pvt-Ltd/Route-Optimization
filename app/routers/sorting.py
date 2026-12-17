@@ -6,12 +6,18 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from app.schemas import ApplyDeliveryPinGroupRequest, DeliveryPinGroupRequest, RunSortingRequest
+from app.schemas import (
+    ApplyDeliveryPinGroupRequest, DeliveryPinGroupRequest, EditDeliveryPinGroupRequest,
+    NearbyVerifiedPinsRequest, RunSortingRequest,
+)
 from app.services.delivery_pin_groups import (
     GroupingUnavailable,
     StaleGrouping,
     apply_split_pin,
+    edit_delivery_pin_group,
+    preview_editable_pins,
     preview_split_pins,
+    read_nearby_verified_pins,
 )
 from app.services.sorting import run_sorting_pipeline
 
@@ -78,6 +84,35 @@ def review_delivery_pins(payload: DeliveryPinGroupRequest):
 def group_delivery_pins(payload: ApplyDeliveryPinGroupRequest):
     try:
         apply_split_pin(payload.drsId, payload.reviewId, payload.pinId)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (StaleGrouping, GroupingUnavailable) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "ok"}
+
+
+@router.post("/delivery-pin-groups/editor")
+def read_pin_editor(payload: DeliveryPinGroupRequest):
+    try:
+        return {"groups": preview_editable_pins(payload.drsId)}
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except GroupingUnavailable as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post("/delivery-pin-groups/nearby")
+def nearby_verified_pins(payload: NearbyVerifiedPinsRequest):
+    return {"pins": read_nearby_verified_pins(payload.latitude, payload.longitude, payload.radiusMeters)}
+
+
+@router.post("/delivery-pin-groups/edit")
+def save_pin_editor(payload: EditDeliveryPinGroupRequest):
+    try:
+        edit_delivery_pin_group(
+            payload.drsId, payload.reviewId, pin_id=payload.pinId, verified_id=payload.verifiedCacheId,
+            location=payload.location.model_dump() if payload.location else None,
+        )
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except (StaleGrouping, GroupingUnavailable) as error:

@@ -1,5 +1,4 @@
 import os
-from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -53,23 +52,11 @@ class DeliveryPinGroupTest(unittest.TestCase):
         gate_two = stop(22, PIN_13, conflicting, entrance=conflicting + " Gate 2")
         self.assertFalse(grouping._clusters([gate_one, gate_two]))
 
-    def test_conflicting_pincodes_require_two_current_independent_confirmations(self):
+    def test_conflicting_pincodes_use_review_even_with_a_majority(self):
         conflicting = SHAHI.replace("560102", "560103")
-        group = [stop(23, PIN_3), stop(24, PIN_3), stop(25, PIN_3), stop(22, PIN_13, conflicting)]
-        pin_saved = "2026-12-12T04:20:00+00:00"
-        for member in group[:2]:
-            member.routing.update(locationOverridden=True, overriddenAt=pin_saved)
-
-        def event(actor, *, minute=21, point=PIN_3):
-            return {
-                "source": "pin_confirmed", "adminId": actor,
-                "timestamp": datetime(2026, 12, 12, 4, minute, tzinfo=timezone.utc),
-                "toLatitude": point[0], "toLongitude": point[1],
-            }
-        histories = {"23": [event("a")], "24": [event("a"), event("b", minute=19), event("b", point=PIN_13)]}
-        self.assertIsNone(grouping._automatic_pin(group, {}, histories))
-        histories["24"].append(event("b"))
-        self.assertEqual(grouping._automatic_pin(group, {}, histories), PIN_3)
+        group = [stop(23, PIN_3, actor="A"), stop(24, PIN_3, actor="B"), stop(22, PIN_13, conflicting)]
+        self.assertEqual(grouping._review(group)["recommendedPinId"], "23")
+        self.assertIsNone(grouping._automatic_pin(group, {}))
 
     def test_unique_verified_address_wins_over_larger_unverified_pin(self):
         stops = [stop(i, PIN_3) for i in range(1, 11)] + [stop(13, PIN_13)]
@@ -80,9 +67,51 @@ class DeliveryPinGroupTest(unittest.TestCase):
         cache["other"] = {**cache["entry"], "latitude": PIN_3[0], "longitude": PIN_3[1]}
         self.assertIsNone(grouping._automatic_pin(stops, cache))
 
-    def test_clear_majority_with_independent_confirmations(self):
+    def test_majority_stays_manual_and_shared_pin_is_automatic(self):
         stops = [stop(3, PIN_3, actor="A"), stop(4, PIN_3, actor="B"), stop(13, PIN_13)]
-        self.assertEqual(grouping._automatic_pin(stops, {}), PIN_3)
+        self.assertIsNone(grouping._automatic_pin(stops, {}))
+        self.assertEqual(grouping._automatic_pin(stops[:2], {}), PIN_3)
+
+    def test_editor_can_reopen_and_move_a_saved_group(self):
+        members = [stop(3, PIN_3), stop(13, PIN_13)]
+        refs = {s.id: s.id for s in members}
+        client = Mock()
+        tx = client.transaction.return_value
+        with (
+            patch.object(grouping, "get_fs_client", return_value=client),
+            patch.object(grouping.firestore, "transactional", side_effect=lambda callback: callback),
+            patch.object(grouping, "_sheet", return_value=("sheet", {"routingStatus": "IN_EXECUTION"})),
+            patch.object(grouping, "_load", return_value=(refs, {}, {}, [members])),
+        ):
+            with self.assertRaises(grouping.StaleGrouping):
+                grouping.edit_delivery_pin_group("DRS1", "old", pin_id="13")
+            tx.update.assert_not_called()
+            grouping.edit_delivery_pin_group("DRS1", grouping._review(members)["id"], pin_id="13")
+            reopened = [grouping._stop(s.routing, {"receiver": {"address": SHAHI}}, set()) for s in members]
+            self.assertEqual(len(grouping._pin_choices(reopened)), 1)
+            self.assertEqual(grouping._clusters(reopened, editing=True), [reopened])
+            location = dict(zip(("latitude", "longitude"), PIN_23))
+            with patch.object(grouping, "_load", return_value=(refs, {}, {}, [reopened])):
+                grouping.edit_delivery_pin_group("DRS1", grouping._review(reopened)["id"], location=location)
+        self.assertEqual({grouping._point(grouping.routing_group(s.routing)) for s in reopened}, {PIN_23})
+        self.assertEqual({grouping._point(s.routing) for s in reopened}, {PIN_3, PIN_13})
+
+    def test_editor_keeps_address_and_nearby_cache_pin_distinct(self):
+        group = [stop(3, PIN_3), stop(13, PIN_13)]
+        other = SHAHI.replace("Shahi Exports", "Other Company")
+        entry = {"verified": True, "latitude": PIN_3[0], "longitude": PIN_3[1], "address_raw": SHAHI,
+                 "address_normalized": grouping.normalize_address(SHAHI)}
+        nearby = {**entry, "address_raw": other, "address_normalized": grouping.normalize_address(other)}
+        with (
+            patch.object(grouping, "get_fs_client"),
+            patch.object(grouping, "_sheet", return_value=("sheet", {})),
+            patch.object(grouping, "_load", return_value=({}, {}, {}, [group])),
+            patch.object(grouping, "_cache_for_clusters", return_value={"match": entry, "nearby": nearby}),
+            patch.object(grouping, "nearby_verified_entries", return_value=[(123.4, "nearby", nearby)]),
+        ):
+            self.assertEqual(grouping.preview_editable_pins("DRS1")[0]["verifiedPins"][0]["address"], SHAHI)
+            pins = grouping.read_nearby_verified_pins(*PIN_13, 500)
+            self.assertEqual([(pin["address"], pin["distanceMeters"]) for pin in pins], [(other, 123)])
 
     def test_split_review_keeps_nearby_business_and_other_entrance_separate(self):
         compact = SHAHI.replace("AKR ", "AKR")

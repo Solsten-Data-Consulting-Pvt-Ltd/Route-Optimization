@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -66,6 +66,23 @@ class DeliveryLocation(BaseModel):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
     accuracy: Optional[float] = Field(default=None, ge=0)
+
+
+class NearbyVerifiedPinsRequest(DeliveryLocation):
+    radiusMeters: Literal[500, 1000] = 500
+
+
+class EditDeliveryPinGroupRequest(DeliveryPinGroupRequest):
+    reviewId: str = Field(pattern=r"^[0-9a-f]{24}$")
+    pinId: str | None = Field(default=None, min_length=1, max_length=150)
+    verifiedCacheId: str | None = Field(default=None, min_length=1, max_length=150, pattern=r"^[^/]+$")
+    location: DeliveryLocation | None = None
+
+    @model_validator(mode="after")
+    def _require_one_destination(self):
+        if bool(self.pinId) == bool(self.location) or (self.verifiedCacheId and not self.location):
+            raise ValueError("Select an existing pin or supply a destination location")
+        return self
 
 
 class GeocodeCacheConfirmRequest(BaseModel):

@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
 from hashlib import sha256
 from itertools import combinations
 import json
@@ -15,7 +14,7 @@ from rapidfuzz import fuzz
 
 from app.db.clients import get_fs_client
 from app.db.firestore import CONSIGNMENTS_COLLECTION, ROUTING_COLLECTION
-from app.db.geocache import normalize_address
+from app.db.geocache import nearby_verified_entries, normalize_address
 from app.services.address_match import (
     GENERIC_WORDS,
     consignment_match_info,
@@ -92,6 +91,7 @@ class Stop:
     memo_ids: set
     group: dict | None
     point: tuple
+    address: str
 
     @property
     def id(self):
@@ -120,7 +120,7 @@ def _stop(routing, consignment, memo_ids):
     group = routing_group(routing)
     return Stop(
         routing, match, _business(address), set(ENTRANCE.findall(full_address.lower())),
-        door_numbers(loose_key(match["match_key"])), memo_ids, group, _point(group or routing),
+        door_numbers(loose_key(match["match_key"])), memo_ids, group, _point(group or routing), full_address,
     )
 
 
@@ -166,7 +166,7 @@ def _relationship(a, b):
     return 0
 
 
-def _clusters(stops):
+def _clusters(stops, editing=False):
     """Only accept a candidate if it matches every existing member.
 
     A vague label must never join two conflicting addresses transitively.
@@ -175,19 +175,21 @@ def _clusters(stops):
     for stop in stops:
         if stop.group:
             saved[(stop.group["id"], stop.point)].append(stop)
-    clusters = list(saved.values())
-    for stop in sorted((s for s in stops if not s.group), key=lambda s: (
+    clusters = [] if editing else list(saved.values())
+    units = list(saved.values()) if editing else []
+    units.extend([stop] for stop in sorted((s for s in stops if not s.group), key=lambda s: (
         not s.entrances, not s.site_numbers, s.sequence or math.inf, s.id,
-    )):
-        matches = [(index, [_relationship(stop, other) for other in group])
+    )))
+    for unit in units:
+        matches = [(index, [_relationship(stop, other) for stop in unit for other in group])
                    for index, group in enumerate(clusters)]
         choices = [(min(scores), index) for index, scores in matches if all(scores)]
         strongest = max((score for score, _ in choices), default=0)
         equally_likely = [index for score, index in choices if score == strongest]
         if len(equally_likely) != 1:
-            clusters.append([stop])
+            clusters.append(unit)
         else:
-            clusters[equally_likely[0]].append(stop)
+            clusters[equally_likely[0]].extend(unit)
 
     # A parcel may have tied during address clustering. If a unique PIN-code
     # review already offers its exact pin, include it when every address fits.
@@ -204,7 +206,7 @@ def _clusters(stops):
 
     return [
         sorted(group, key=lambda s: (s.sequence or math.inf, s.id))
-        for group in clusters if len(group) > 1
+        for group in clusters if group and (editing or len(group) > 1)
     ]
 
 
@@ -264,10 +266,9 @@ def _review(stops):
     }
 
 
-def _verified_pins(stops, cache):
+def _matching_verified_entries(stops, cache):
     addresses = {normalize_address(s.match["match_address"]) for s in stops}
     ids = {s.routing.get("geocode_cache_id") for s in stops}
-    points = {}
     for cache_id, entry in cache.items():
         if not entry.get("verified") or not _point(entry):
             continue
@@ -294,61 +295,24 @@ def _verified_pins(stops, cache):
             )
         ):
             continue
-        points[_point_key(_point(entry))] = _point(entry)
-    return list(points.values())
+        yield cache_id, entry
 
 
-def _timestamp(value):
-    if isinstance(value, str):
-        try:
-            value = datetime.fromisoformat(value)
-        except ValueError:
-            return None
-    return value if isinstance(value, datetime) and value.tzinfo is not None else None
+def _verified_pins(stops, cache):
+    points = (_point(entry) for _, entry in _matching_verified_entries(stops, cache))
+    return list({_point_key(point): point for point in points}.values())
 
 
-def _current_pin_confirmers(stop, history):
-    routing = stop.routing
-    if not routing.get("locationOverridden") or _point(routing) != stop.point:
-        return set()
-    people = {routing["overriddenBy"]} if routing.get("overriddenBy") else set()
-    saved_at = _timestamp(routing.get("overriddenAt"))
-    for event in history:
-        actor = event.get("adminId") or event.get("executiveId")
-        recorded_at = _timestamp(event.get("timestamp"))
-        if (actor and saved_at and recorded_at and recorded_at >= saved_at
-                and event.get("source") == "pin_confirmed"
-                and (event.get("toLatitude"), event.get("toLongitude")) == stop.point):
-            people.add(actor)
-    return people
-
-
-def _confirmed_majority_pin(stops, histories):
-    majority = _majority_on_split_pin(stops)
-    people = set().union(*(_current_pin_confirmers(s, histories.get(s.id, ())) for s in majority))
-    return majority[0].point if len(people) >= 2 else None
-
-
-def _automatic_pin(stops, cache, histories=None):
-    histories = histories or {}
-    pins = _by_pin(stops)
-    if _has_pincode_conflict(stops):
-        if (len({s.business for s in stops}) != 1
-                or len({frozenset(s.entrances) for s in stops}) != 1
-                or not all(_relationship(a, b) for a, b in combinations(stops, 2))):
-            return None
-        point = _confirmed_majority_pin(stops, histories)
-        # Preserve a previous choice if the new majority points elsewhere.
-        return point if all(not s.group or s.point == point for s in stops) else None
-    if not all(_relationship(a, b) == 2 for a, b in combinations(stops, 2)):
+def _automatic_pin(stops, cache):
+    if _has_pincode_conflict(stops) or not all(
+        _relationship(a, b) == 2 for a, b in combinations(stops, 2)
+    ):
         return None
 
     prior = {s.group["id"]: s.point for s in stops if s.group}
     if len(prior) == 1:
         point = next(iter(prior.values()))
-        if any(not s.group and s.routing.get("locationOverridden") and s.point != point for s in stops):
-            return None
-        return point
+        return point if all(s.point == point for s in stops) else None
     if len(prior) > 1:
         return None
 
@@ -357,10 +321,9 @@ def _automatic_pin(stops, cache, histories=None):
         return verified[0]
     if len(verified) > 1:
         return None
-    if len(pins) == 1:
+    if len(_by_pin(stops)) == 1:
         return stops[0].point
-
-    return _confirmed_majority_pin(stops, histories)
+    return None
 
 
 def _write_group(tx, refs, stops, point):
@@ -400,7 +363,7 @@ def _closed(sheet):
     return sheet.get("routingStatus") == "COMPLETED" or sheet.get("status") == "completed"
 
 
-def _load(client, drs_id, tx=None):
+def _load(client, drs_id, tx=None, *, editing=False):
     refs, routing, consignments, members = {}, {}, {}, defaultdict(set)
     for doc in _where(client.collection(ROUTING_COLLECTION), "drsId", "==", drs_id).get(transaction=tx):
         row = doc.to_dict()
@@ -417,7 +380,7 @@ def _load(client, drs_id, tx=None):
     stops = [_stop(row, consignments[cid], members[cid])
              for cid, row in routing.items() if cid in consignments]
     statuses = {cid: con.get("status") for cid, con in consignments.items()}
-    return refs, routing, statuses, _clusters([s for s in stops if s])
+    return refs, routing, statuses, _clusters([s for s in stops if s], editing=editing)
 
 
 def _cache_for_clusters(client, clusters, tx):
@@ -437,20 +400,6 @@ def _cache_for_clusters(client, clusters, tx):
     return entries
 
 
-def _confirmation_history(client, clusters, tx):
-    history = client.collection("consignments_activity_history")
-    refs = [
-        history.document(s.id) for group in clusters for s in _majority_on_split_pin(group)
-        if s.routing.get("locationOverridden") and s.routing.get("overriddenAt")
-        and _point(s.routing) == s.point
-    ]
-    return {
-        doc.id: (doc.to_dict() or {}).get("activities") or []
-        for doc in client.get_all(refs, field_paths=["activities"], transaction=tx)
-        if doc.exists
-    } if refs else {}
-
-
 def prepare_sorting_groups(drs_id, drs_no):
     """Apply clear matches and return the same route pins to the sorter."""
     client = get_fs_client()
@@ -466,10 +415,9 @@ def prepare_sorting_groups(drs_id, drs_no):
                and not _has_pincode_conflict(group)
                and all(_relationship(a, b) == 2 for a, b in combinations(group, 2))]
         cache = _cache_for_clusters(client, new, tx)
-        histories = _confirmation_history(client, clusters, tx)
         pins_changed = False
         for group in clusters:
-            point = _automatic_pin(group, cache, histories)
+            point = _automatic_pin(group, cache)
             if point:
                 pins_changed = _write_group(tx, refs, group, point) or pins_changed
         if pins_changed:
@@ -507,5 +455,78 @@ def apply_split_pin(drs_id, review_id, pin_id):
                 tx.update(drs_ref, RESET_ROUTE_GEOMETRY)
                 return
         raise StaleGrouping("These pins changed. Review the current pins and try again.")
+
+    apply(client.transaction())
+
+
+def _cache_pin(cache_id, entry):
+    formatted = entry.get("formatted_address") or ""
+    address = entry.get("address_raw") or formatted or entry.get("address_normalized")
+    pincode = extract_pincode(formatted)
+    if pincode and address and not extract_pincode(address):
+        address = f"{address}, {pincode}"
+    return {"id": cache_id, "address": address, "latitude": entry["latitude"], "longitude": entry["longitude"]}
+
+
+def read_nearby_verified_pins(latitude, longitude, radius_meters):
+    pins = []
+    for distance, cache_id, entry in nearby_verified_entries(latitude, longitude, radius_meters):
+        if not _point(entry):
+            continue
+        pin = _cache_pin(cache_id, entry)
+        if pin["address"]:
+            pins.append({**pin, "distanceMeters": round(distance)})
+    return pins
+
+
+def preview_editable_pins(drs_id):
+    client = get_fs_client()
+    _, sheet = _sheet(client, drs_id, None)
+    if _closed(sheet) or sheet.get("routingStatus") == "OPTIMIZING":
+        raise GroupingUnavailable("This DRS is closed or being optimized.")
+    _, _, _, groups = _load(client, drs_id, editing=True)
+    cache = _cache_for_clusters(client, groups, None)
+    reviews = []
+    for group in groups:
+        review = _review(group)
+        verified = [_cache_pin(cache_id, entry) for cache_id, entry in _matching_verified_entries(group, cache)]
+        majority = _majority_on_split_pin(group)
+        reviews.append({
+            **review,
+            "address": group[0].address,
+            "recommendedPinId": majority[0].id if majority else None,
+            "verifiedPins": verified,
+        })
+    return sorted(reviews, key=lambda review: (len(review["pins"]) < 2, review["label"].casefold(), review["id"]))
+
+
+def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None, location=None):
+    client = get_fs_client()
+
+    @firestore.transactional
+    def apply(tx):
+        drs_ref, sheet = _sheet(client, drs_id, tx)
+        if _closed(sheet) or sheet.get("routingStatus") == "OPTIMIZING":
+            raise GroupingUnavailable("This DRS is closed or being optimized.")
+        refs, _, _, groups = _load(client, drs_id, tx, editing=True)
+        group = next((group for group in groups if _review(group)["id"] == review_id), None)
+        if group is None:
+            raise StaleGrouping("These parcels changed. Select the current pins and try again.")
+        if pin_id:
+            pin = next((pin for pin in _pin_choices(group) if pin["id"] == pin_id), None)
+            point = _point(pin) if pin else None
+        elif verified_id:
+            doc = client.collection("geocode_cache").document(verified_id).get(transaction=tx)
+            entries = {verified_id: doc.to_dict()} if doc.exists else {}
+            match = next(_matching_verified_entries(group, entries), None)
+            point = _point(match[1]) if match else None
+            if point != _point(location or {}):
+                raise StaleGrouping("The verified pin changed. Review the current pin and try again.")
+        else:
+            point = _point(location or {})
+        if point is None:
+            raise StaleGrouping("Choose a valid destination for these parcels.")
+        if _write_group(tx, refs, group, point):
+            tx.update(drs_ref, RESET_ROUTE_GEOMETRY)
 
     apply(client.transaction())
