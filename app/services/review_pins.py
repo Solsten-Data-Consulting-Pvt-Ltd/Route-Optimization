@@ -10,9 +10,14 @@ from google.cloud import firestore
 
 from app.db.clients import get_fs_client
 from app.db.firestore import CONSIGNMENTS_COLLECTION, ROUTING_COLLECTION, routing_cache_fields
-from app.db.geocache import cache_key, find_cache_entry, get_cache_entry, invalidate_snapshot, normalize_address
+from app.db.geocache import (
+    SAME_BUILDING_RADIUS_METERS, cache_key, find_cache_entry, get_cache_entry,
+    invalidate_snapshot, nearby_verified_entries, normalize_address,
+)
 from app.services import cache_verify as verify
-from app.schemas import ReviewDelivery
+from app.services.address_match import extract_pincode, same_business
+from app.services.delivery_pin_groups import match_saved_pin_pairs
+from app.schemas import ReviewDelivery, SavedPinLabel
 
 
 class Changed(Exception):
@@ -108,8 +113,51 @@ def _plan(request):
                      "newPins": sum(pin["creating"] for pin in pins.values())}
 
 
+def _nearby_options(targets, point, revision):
+    """Propose existing verified locations without ever overwriting a different owner."""
+    owned = {target.cache_id for target in targets}
+    labels = set()
+    for target in targets:
+        receiver = target.consignment.get("receiver") or {}
+        raw = receiver.get("fullAddress") or target.address
+        components = receiver.get("addressComponent") or receiver.get("addressComponents") or {}
+        postcode = components.get("postal_code") or target.routing.get("pincode")
+        labels.add((raw, target.address, extract_pincode(raw, target.address, str(postcode or "")) or ""))
+    incoming = [SavedPinLabel(address=raw, normalized=normalize_address(address), pincode=postcode,
+                              latitude=point.latitude, longitude=point.longitude)
+                for raw, address, postcode in labels]
+    # Only a genuinely new spelling can be attached. Existing documents
+    # require the separate merge preview and borrowed pins retain their own undo.
+    new = all(not t.entry and not t.borrowed_from and not t.routing.get("geocode_cache_id") for t in targets)
+    for gap, key, data in nearby_verified_entries(point.latitude, point.longitude, SAME_BUILDING_RADIUS_METERS):
+        if key in owned or not data.get("verified"):
+            continue
+        raw = data.get("address_raw") or data.get("address_normalized") or ""
+        if not raw or not (data.get("address_normalized") or normalize_address(raw)):
+            continue
+        saved = SavedPinLabel(address=raw, normalized=data.get("address_normalized") or normalize_address(raw),
+                              pincode=extract_pincode(raw) or str(data.get("pincode") or ""),
+                              latitude=data["latitude"], longitude=data["longitude"])
+        results = match_saved_pin_pairs([(label, saved) for label in incoming])
+        if "different" in results:
+            continue
+        option = {"address": raw, "latitude": saved.latitude, "longitude": saved.longitude,
+                  "distanceMeters": round(gap)}
+        if new and all(label.pincode and label.pincode == saved.pincode and
+                       (result == "strong" or same_business(label.address, raw)) and
+                       not verify._names_other_building(data, label.normalized)
+                       for label, result in zip(incoming, results)):
+            option["reuseRevision"] = sha256(json.dumps(
+                [revision, key, option, saved.normalized], sort_keys=True).encode()).hexdigest()
+        yield key, data, option
+
+
 def preview(request):
-    return _plan(request)[1]
+    targets, plan = _plan(request)
+    if request.checkNearby and request.correction and all(t.address for t in targets):
+        plan["nearbyMatches"] = [option for _, _, option in
+                                 _nearby_options(targets, request.correction, plan["revision"])]
+    return plan
 
 
 def _create_pin(target, point, actor):
@@ -123,7 +171,7 @@ def _create_pin(target, point, actor):
             "label_pincodes": verify._pincodes(target.routing, target.consignment)}
 
 
-def _commit(tx, client, request, targets):
+def _commit(tx, client, request, targets, reuse=None):
     # Read every dependency before queuing writes. A retry must validate
     # against the preview again, even when another reviewer edited a sibling.
     cache = client.collection("geocode_cache")
@@ -140,9 +188,24 @@ def _commit(tx, client, request, targets):
         expected[routes.document(cid)] = target.routing or None
         expected[consignments.document(cid)] = target.consignment or None
         expected[cache.document(target.cache_id)] = target.entry
+    if reuse:
+        keeper, entry, _ = reuse
+        expected[cache.document(keeper)] = entry
     current = _read_documents(client, list(expected), transaction=tx)
     if current != expected:
         raise Changed()
+
+    if reuse:
+        # The alias is itself the lookup link. Do not move a verified point,
+        # overwrite a delivery's routing history or create a second document.
+        aliases = sorted({normalize_address(t.address) for t in targets})
+        for alias in aliases:
+            for field, op in (("address_normalized", "=="), ("address_normalized_variants", "array_contains")):
+                if list(cache.where(field, op, alias).limit(1).stream(transaction=tx)):
+                    raise Changed()
+        tx.update(cache.document(keeper), {"address_normalized_variants": firestore.ArrayUnion(aliases),
+                                           "updated_at": firestore.SERVER_TIMESTAMP})
+        return [{"id": keeper, "linkedVariants": aliases}]
 
     previous = []
     for key, target in owners.items():
@@ -177,6 +240,14 @@ def apply(request):
     if plan["revision"] != request.revision:
         raise Changed()
     client = get_fs_client()
-    previous = firestore.transactional(_commit)(client.transaction(), client, request, targets)
+    reuse = None
+    if request.reuseRevision:
+        if not request.correction:
+            raise Changed()
+        reuse = next((item for item in _nearby_options(targets, request.correction, plan["revision"])
+                      if item[2].get("reuseRevision") == request.reuseRevision), None)
+        if not reuse:
+            raise Changed()
+    previous = firestore.transactional(_commit)(client.transaction(), client, request, targets, reuse)
     invalidate_snapshot()
-    return {"pinCount": plan["pinCount"], "previous": previous}
+    return {"pinCount": len(previous), "previous": previous}

@@ -71,11 +71,101 @@ class SavedPinMatchingTest(unittest.TestCase):
             pair = [self.pin(part, "shahi exports") for part in (left, right)]
             self.assertEqual(match_saved_pin_pairs([pair]), ["different"])
 
+    def test_shared_coordinates_are_review_evidence_only(self):
+        def pin(text, lat=12.91, code="560102"):
+            return SavedPinLabel(address=text, normalized=normalize_address(text), pincode=code,
+                                 latitude=lat, longitude=77.67)
+        atm = pin("Shahi Exports Pvt Ltd, AKR, HDFC Bank ATM, Bellandur")
+        other = pin("Shahi Export Pvt Ltd, A Ambedpura, Ake Building, Belurdur Gate")
+        self.assertEqual(match_saved_pin_pairs([(atm, other)]), ["possible"])
+        self.assertEqual(match_saved_pin_pairs([(atm, other.model_copy(update={"pincode": "560103"}))]), ["possible"])
+        self.assertEqual(match_saved_pin_pairs([(atm, pin("Another Company, AKR, HDFC Bank ATM"))]), ["different"])
+        for detail in ("Gate", "Unit", "Plot"):
+            pair = [pin("Shahi Exports Pvt Ltd, " + detail + " " + n) for n in ("1A", "1B")]
+            self.assertEqual(match_saved_pin_pairs([pair]), ["different"])
+
     def test_legacy_labels_and_missing_gate(self):
         old = SavedPinLabel(address="12 MG Road Bengaluru", normalized="12 mg road bengaluru")
         self.assertEqual(match_saved_pin_pairs([(old, old)]), ["strong"])
         pair = [self.pin(part, "shahi exports") for part in ("18/2A, Gate 1", "18/2A")]
         self.assertEqual(match_saved_pin_pairs([pair]), ["possible"])
+
+
+class VerifiedPinReuseTest(unittest.TestCase):
+    def setUp(self):
+        self.request = ReviewPinsRequest(
+            deliveries=[dict(consignmentId="one", latitude=12.95, longitude=77.6)],
+            correction=dict(latitude=12.95, longitude=77.6), checkNearby=True,
+        )
+        self.address = "Shahi Exports Pvt Ltd, Unit 17A, Sarjapur Road, Bengaluru 560102"
+        self.target = review_pins.Target(self.request.deliveries[0], {"drsId": "sheet"},
+            {"receiver": {"address": self.address}}, "new", None)
+        raw = "Shahi Exports Private Limited, Unit 17A, Sarjapur Main Road, Bengaluru 560102"
+        self.saved = {"address_raw": raw, "address_normalized": normalize_address(raw),
+                      "latitude": 12.9501, "longitude": 77.6, "verified": True}
+        for name, value in [("nearby_verified_entries", [(11, "keeper", self.saved)]),
+                            ("_load_records", ({}, {})), ("_target", self.target)]:
+            mock = patch.object(review_pins, name, return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_reuse_links_only_the_new_spelling_and_undo_removes_only_that_spelling(self):
+        plan = review_pins.preview(self.request)
+        option, = plan["nearbyMatches"]
+        self.assertEqual(option["distanceMeters"], 11)
+        payload = ApplyReviewPinsRequest(**self.request.model_dump(), revision=plan["revision"],
+                                         actor="admin", reuseRevision=option["reuseRevision"])
+        tx, client, cache = Mock(), Mock(), Mock()
+        cache.document.side_effect = lambda key: ("geocode_cache", key)
+        client.collection.side_effect = lambda name: cache if name == "geocode_cache" else SimpleNamespace(
+            document=lambda key: (name, key))
+        client.transaction.return_value = tx
+        stream = cache.where.return_value.limit.return_value.stream
+        stream.return_value = []
+        current = {(review_pins.ROUTING_COLLECTION, "one"): self.target.routing,
+                   (review_pins.CONSIGNMENTS_COLLECTION, "one"): self.target.consignment,
+                   ("geocode_cache", "new"): None, ("geocode_cache", "keeper"): self.saved}
+        with patch.object(review_pins, "get_fs_client", return_value=client), \
+             patch.object(review_pins, "_read_documents", return_value=current), \
+             patch.object(review_pins.firestore, "transactional", side_effect=lambda fn: fn):
+            result = review_pins.apply(payload)
+            alias = normalize_address(self.address)
+            self.assertEqual(result["previous"], [{"id": "keeper", "linkedVariants": [alias]}])
+            tx.create.assert_not_called()
+            tx.set.assert_not_called()
+            tx.update.assert_called_once()
+            ref, update = tx.update.call_args.args
+            self.assertEqual(ref, ("geocode_cache", "keeper"))
+            self.assertEqual(set(update), {"address_normalized_variants", "updated_at"})
+            self.assertEqual(update["address_normalized_variants"].values, [alias])
+            tx.reset_mock()
+            stream.return_value = [Mock()]
+            with self.assertRaises(review_pins.Changed):
+                review_pins.apply(payload)
+            stream.return_value = []
+            self.saved["latitude"] += 0.0001
+            with self.assertRaises(review_pins.Changed):
+                review_pins.apply(payload)
+            tx.update.assert_not_called()
+        with patch.object(cache_verify, "get_fs_client") as db:
+            ref = db.return_value.collection.return_value.document.return_value
+            cache_verify.restore(result["previous"][0])
+            undo = ref.update.call_args.args[0]
+            self.assertEqual(set(undo), {"address_normalized_variants", "updated_at"})
+            self.assertIsInstance(undo["address_normalized_variants"], review_pins.firestore.ArrayRemove)
+            self.assertEqual(undo["address_normalized_variants"].values, [alias])
+
+    def test_owned_or_different_postcode_never_links_and_conflicting_unit_is_hidden(self):
+        self.target.entry = {"verified": True}
+        option, = review_pins.preview(self.request)["nearbyMatches"]
+        self.assertNotIn("reuseRevision", option)
+        self.target.entry = None
+        receiver = self.target.consignment["receiver"]
+        receiver["address"] = self.address.replace("560102", "560103")
+        option, = review_pins.preview(self.request)["nearbyMatches"]
+        self.assertNotIn("reuseRevision", option)
+        receiver["address"] = self.address.replace("17A", "17B")
+        self.assertEqual(review_pins.preview(self.request)["nearbyMatches"], [])
 
 
 class PinPreviewTest(unittest.TestCase):

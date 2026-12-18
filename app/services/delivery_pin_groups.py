@@ -6,7 +6,6 @@ from hashlib import sha256
 from itertools import combinations
 import json
 import math
-import re
 
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
@@ -14,8 +13,12 @@ from rapidfuzz import fuzz
 
 from app.db.clients import get_fs_client
 from app.db.firestore import CONSIGNMENTS_COLLECTION, ROUTING_COLLECTION
-from app.db.geocache import nearby_verified_entries, normalize_address, safe_cache_similarity
+from app.db.geocache import (
+    SAME_BUILDING_RADIUS_METERS, distance_meters, nearby_verified_entries, normalize_address, safe_cache_similarity,
+)
 from app.services.address_match import (
+    ATTACHED_BUILDING_NUMBER, BUILDING_NUMBER, ENTRANCE, UNIT_NUMBER,
+    business_name, conflicting_site, same_business, units as _units,
     GENERIC_WORDS,
     consignment_match_info,
     door_numbers,
@@ -29,14 +32,6 @@ from app.services.address_match import (
 from app.services.tsp import haversine_distance
 
 PENDING = {"Pending", "In_Transit", "Out_For_Delivery"}
-LEGAL_SUFFIX = re.compile(r"\b(?:pvt|private|limited|ltd|llp)\b", re.I)
-NUMBER_PREFIX = r"(?=\b|\d)\s*(?:no\.?\s*)?[-:#]?\s*"
-ENTRANCE = re.compile(r"\b(?:gate|entrance)" + NUMBER_PREFIX + r"(\d+[a-z]?|[a-z]\d*)\b", re.I)
-UNIT_NUMBER = re.compile(r"\bunit" + NUMBER_PREFIX + r"(\d+(?:\s*-?\s*[a-z])?|[a-z]\d*)\b", re.I)
-BUILDING_NUMBER = re.compile(
-    r"\b(?:building|plot|block|door|site)" + NUMBER_PREFIX + r"(\d+(?:/\d+)?[a-z]?|[a-z]\d*)\b", re.I
-)
-ATTACHED_BUILDING_NUMBER = re.compile(r"\b([a-z]{2,})(?=\d+/\d)", re.I)
 MAX_REVIEW_SPREAD_KM = 0.3
 MAX_PINCODE_REVIEW_SPREAD_KM = 0.05
 RESET_ROUTE_GEOMETRY = {
@@ -80,12 +75,6 @@ def routing_group(routing):
     ):
         return group
     return None
-
-
-def _business(address):
-    first = address.split(",", 1)[0]
-    suffix = LEGAL_SUFFIX.search(first)
-    return match_key(first[:suffix.start()] if suffix else first)
 
 
 @dataclass
@@ -134,17 +123,15 @@ def _address_stop(receiver, routing, memo_ids):
     full_address = receiver.get("fullAddress") or address
     group = routing_group(routing)
     return Stop(
-        routing, match, _business(address), set(ENTRANCE.findall(full_address.lower())),
+        routing, match, business_name(address), set(ENTRANCE.findall(full_address.lower())),
         door_numbers(loose_key(match["match_key"])), memo_ids, group, _point(group or routing), full_address,
     )
 
 
-def _units(address):
-    return {re.sub(r"[-\s]", "", unit.lower()) for unit in UNIT_NUMBER.findall(address)}
-
-
 def _relationship(a, b, *, review_addresses=False):
     """0 for distinct, 1 for review, 2 for a clear same-place match."""
+    if conflicting_site(a.address, b.address):
+        return 0
     pa, pb = a.match["pincode"], b.match["pincode"]
     if review_addresses and (not pa or pa != pb):
         return 0
@@ -228,9 +215,13 @@ def _saved_plot_numbers(text):
 def _saved_pin_match(left, right):
     # Saved pins have no delivery GPS evidence. A common street or identical
     # cleaned cache key must never hide a different gate, unit or plot.
-    if left.pincode and right.pincode and left.pincode != right.pincode:
-        return "different"
+    gap = distance_meters(left.latitude, left.longitude, right.latitude, right.longitude)
+    nearby = gap is not None and gap <= SAME_BUILDING_RADIUS_METERS
+    company = same_business(left.address, right.address)
+    shared = left.sharedSpelling and right.sharedSpelling
     incomplete = left.pincode != right.pincode
+    if conflicting_site(left.address, right.address) or conflicting_site(left.normalized, right.normalized):
+        return "different"
     for extract in (ENTRANCE.findall, _units, BUILDING_NUMBER.findall, _saved_plot_numbers):
         # Check the original label independently so a shared cleaned address
         # cannot mask a conflict. Also check legacy records with only a key.
@@ -241,18 +232,25 @@ def _saved_pin_match(left, right):
                 if extract != _saved_plot_numbers or not (a <= b or b <= a):
                     return "different"
             incomplete |= a != b
+    # A business at one site can be described by very different landmarks.
+    # This can only nominate a pair for human review, never authorize reuse.
+    suggest = company and (nearby or (shared and gap is not None and gap <= 200))
+    if left.pincode and right.pincode and left.pincode != right.pincode:
+        return "possible" if suggest else "different"
     a, b = (_review_stop(i, label.address, label.address, label.pincode)
             for i, label in enumerate((left, right)))
     if not a or not b:
         return "possible" if left.normalized == right.normalized else "different"
     # Preserve older exact copies without postal codes. A missing detail on
     # just one label needs review, even if both normalized strings are equal.
+    if extract_pincode(left.address) != extract_pincode(right.address):
+        incomplete = True
     if a.match["match_key"] == b.match["match_key"]:
         return "possible" if incomplete else "strong"
     score = _relationship(a, b, review_addresses=True)
     if score == 2 and not incomplete:
         return "strong"
-    if score or (left.normalized == right.normalized and not (left.pincode and right.pincode)):
+    if suggest or score or (left.normalized == right.normalized and not (left.pincode and right.pincode)):
         return "possible"
     return "different"
 
@@ -297,25 +295,11 @@ def match_review_addresses(labels):
     return result
 
 
-def _conflicting_labels(left, right):
-    # A geocoding address may omit the unit or building on the parcel label.
-    for extract in (_units, BUILDING_NUMBER.findall, ENTRANCE.findall):
-        first, second = set(extract(left.lower())), set(extract(right.lower()))
-        if first and second and first != second:
-            return True
-    return False
-
-
 def _clusters(stops, editing=False):
     """Only accept a candidate if it matches every existing member.
 
     A vague label must never join two conflicting addresses transitively.
     """
-    def score(left, right):
-        if editing and _conflicting_labels(left.address, right.address):
-            return 0
-        return _relationship(left, right)
-
     saved = defaultdict(list)
     for stop in stops:
         if stop.group:
@@ -326,7 +310,7 @@ def _clusters(stops, editing=False):
         not s.entrances, not s.site_numbers, s.sequence or math.inf, s.id,
     )))
     for unit in units:
-        matches = [(index, [score(stop, other) for stop in unit for other in group])
+        matches = [(index, [_relationship(stop, other) for stop in unit for other in group])
                    for index, group in enumerate(clusters)]
         choices = [(min(scores), index) for index, scores in matches if all(scores)]
         strongest = max((score for score, _ in choices), default=0)
@@ -345,7 +329,7 @@ def _clusters(stops, editing=False):
         stop = single[0]
         choices = [group for group in split_reviews
                    if _point_key(stop.point) in _by_pin(group)
-                   and all(score(stop, other) for other in group)]
+                   and all(_relationship(stop, other) for other in group)]
         if len(choices) == 1:
             choices[0].append(single.pop())
 
@@ -436,7 +420,7 @@ def _matching_verified_entries(stops, cache):
         # Its primary label needs to fit this cluster as well.
         if primary not in addresses and (
             cache_id not in ids or not any(
-                _business(label) == s.business for s in stops if s.business
+                business_name(label) == s.business for s in stops if s.business
             )
         ):
             continue
@@ -641,7 +625,7 @@ def preview_editable_pins(drs_id):
                 for cid in pin["consignmentIds"]
             ]
         verified = [_cache_pin(cache_id, entry) for cache_id, entry in _matching_verified_entries(group, cache)
-                    if not any(_conflicting_labels(s.address, entry.get("address_raw") or "") for s in group)]
+                    if not any(conflicting_site(s.address, entry.get("address_raw") or "") for s in group)]
         majority = _majority_on_split_pin(group)
         reviews.append({
             **review,
@@ -732,7 +716,7 @@ def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None,
             match = next(_matching_verified_entries(selected, entries), None)
             point = _point(match[1]) if match else None
             if (not match or point != _point(location or {})
-                    or any(_conflicting_labels(s.address, match[1].get("address_raw") or "") for s in selected)):
+                    or any(conflicting_site(s.address, match[1].get("address_raw") or "") for s in selected)):
                 raise StaleGrouping("The verified pin changed. Review the current pin and try again.")
         else:
             point = _point(location or {})

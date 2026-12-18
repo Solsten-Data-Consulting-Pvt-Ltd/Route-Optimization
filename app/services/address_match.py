@@ -30,6 +30,7 @@ Rules, in order (see `drs_match`):
                                                or token_sort_ratio >= cutoff.
 """
 
+from functools import lru_cache
 import hashlib
 import re
 from typing import Iterable, Optional
@@ -214,6 +215,49 @@ def building_name_conflict(key_a: str, key_b: str, ignore=frozenset()) -> bool:
     return bool(only_a and only_b)
 
 
+# Match the original label before loose_key strips suffixes. A different
+# entrance, unit, block or plot must outrank phone, spelling and proximity.
+NUMBER_PREFIX = r"(?=\b|\d)\s*(?:no\.?\s*)?[-:#]?\s*"
+ENTRANCE = re.compile(r"\b(?:gate|entrance)" + NUMBER_PREFIX + r"(\d+[a-z]?|[a-z]\d*)\b", re.I)
+UNIT_NUMBER = re.compile(r"\bunit" + NUMBER_PREFIX + r"(\d+(?:\s*-?\s*[a-z])?|[a-z]\d*)\b", re.I)
+BUILDING_NUMBER = re.compile(
+    r"\b(?:building|plot|block|door|site)" + NUMBER_PREFIX + r"(\d+(?:/\d+)?[a-z]?|[a-z]\d*)\b", re.I
+)
+ATTACHED_BUILDING_NUMBER = re.compile(r"\b([a-z]{2,})(?=\d+/\d)", re.I)
+_PLOT = re.compile(r"(?<!\d)(\d+/\d+[a-z]?)\b", re.I)
+_LEGAL = re.compile(r"\b(?:pvt|private|limited|ltd|llp)\b", re.I)
+
+
+def units(address):
+    return {re.sub(r"[-\s]", "", unit.lower()) for unit in UNIT_NUMBER.findall(address)}
+
+
+@lru_cache(maxsize=8192)
+def site_details(address):
+    text = SLASH_SPACE_RE.sub("/", PINCODE_RE.sub(" ", (address or "").lower()))
+    # "6th Block, 80 Feet Road" is not Block 80 after punctuation is stripped.
+    text = re.sub(r"\b\d+(?:st|nd|rd|th)\s+block\b", " ", text)
+    return (frozenset(ENTRANCE.findall(text)), frozenset(units(text)),
+            frozenset(BUILDING_NUMBER.findall(text)), frozenset(_PLOT.findall(text)))
+
+
+def conflicting_site(left, right):
+    return any(a and b and a != b for a, b in zip(site_details(left), site_details(right)))
+
+
+def business_name(address):
+    """Use the company clause, skipping a recipient before a legal company name."""
+    parts = BRACKET_P_RE.sub(" pvt ", (address or "").lower()).split(",")[:3]
+    clause = next((part for part in parts if _LEGAL.search(part)), parts[0])
+    return match_key(_LEGAL.split(clause, 1)[0].split(" - ", 1)[0])
+
+
+def same_business(left, right):
+    key = business_name(left)
+    return (key == business_name(right) and
+            len(set(key.split()) - GENERIC_WORDS - BUILDING_TYPE_WORDS) >= 2)
+
+
 def clean_phone(value) -> Optional[str]:
     digits = re.sub(r"\D", "", str(value or ""))[-10:]
     return digits if len(digits) == 10 and digits[0] in "6789" else None
@@ -303,6 +347,8 @@ def drs_match(new: dict, entry: dict) -> Optional[str]:
     if not a_key or not b_key:
         return None
 
+    if conflicting_site(new.get("match_address") or a_key, entry.get("match_address") or b_key):
+        return None
     pa, pb = new.get("pincode"), entry.get("pincode")
     if pa and pb and pa != pb:
         return None

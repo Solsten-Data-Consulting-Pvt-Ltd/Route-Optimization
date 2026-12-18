@@ -53,6 +53,60 @@ class SameBuildingTests(unittest.TestCase):
             match_names=address_match_names(None, address) if names is None else names,
         )
 
+    def test_protect_explicit_entrances_units_and_plots_across_matching_paths(self):
+        for old, new in (("Gate 1", "Gate 2"), ("Unit 17A", "Unit 17B"), ("Plot 18/2A", "Plot 18/2B")):
+            with self.subTest(old=old):
+                self.col.docs.clear()
+                geocache.invalidate_snapshot()
+                left, right = ("Shahi Exports Pvt Ltd, " + part + ", Main Road Bengaluru 560095" for part in (old, new))
+                self._verified("original", left)
+                normalized = geocache.normalize_address(right)
+                self.assertIsNone(geocache._fuzzy_lookup(normalized))
+                self.assertIsNone(geocache._name_lookup(["Shahi Exports"], "560095", normalized=normalized))
+                self.assertNotEqual(self._save(right, place_id="PLACE-original"), "original")
+                self.assertIsNone(geocache._same_building_nearby(["Shahi Exports"], None,
+                    {"latitude": PIN[0], "longitude": PIN[1]}, "560095", normalized))
+                self.assertNotIn(normalized, self.col.docs["original"]["address_normalized_variants"])
+
+    def test_ambiguous_spelling_and_place_id_do_not_pick_an_arbitrary_keeper(self):
+        label = "Shahi Exports Pvt Ltd, Unit 17A, Sarjapur Road, Bengaluru 560095"
+        alias = geocache.normalize_address(label.replace("Road", "Main Road"))
+        for key in ("a", "b"):
+            self._verified(key, label, address_normalized_variants=[alias], place_id="shared")
+        self.assertIsNone(geocache._exact_lookup(alias))
+        self.assertIsNone(geocache._fuzzy_lookup(alias))
+        self.assertIsNone(geocache.find_cache_entry_by_place_id_near("shared", {
+            "latitude": PIN[0], "longitude": PIN[1], "types": ["establishment"],
+        }, normalized=alias))
+
+    def test_fuzzy_hit_with_conflicting_postcode_does_not_learn_spelling(self):
+        label = "Shahi Exports Pvt Ltd, Unit 17A, Sarjapur Road, Bengaluru 560095"
+        self._verified("a", label)
+        incoming = label.replace("Road", "Main Road").replace("560095", "560102")
+        result, outcome = geocache.get_cached_geocode_with_outcome(incoming)
+        self.assertEqual(outcome, "fuzzy_hit")
+        self.assertFalse(result["pincode_match"])
+        self.assertNotIn(geocache.normalize_address(incoming), self.col.docs["a"]["address_normalized_variants"])
+
+    def test_manual_correction_does_not_auto_link_to_a_nearby_verified_owner(self):
+        label = "Shahi Exports Pvt Ltd, Unit 17A, Sarjapur Road, Bengaluru 560095"
+        self._verified("a", label)
+        result = {"latitude": PIN[0], "longitude": PIN[1], "pincode": "560095"}
+        created = geocache.save_to_cache(label.replace("Road", "Main Road"), result, source="verified")
+        self.assertNotEqual(created, "a")
+        self.assertEqual(len(self.col.docs), 2)
+
+    def test_business_unit_and_postcode_reuse_only_one_verified_owner(self):
+        left = "Shahi Exports Private Limited, Unit 17A, Sarjapur Road Bengaluru 560095"
+        right = "Mr. Richard, Shahi Export Pvt Ltd, Unit 17-A, Sarjapur Road Bengaluru 560095"
+        self._verified("original", left)
+        self.assertEqual(self._save(right, names=[]), "original")
+        self.assertEqual(len(self.col.docs), 1)
+        self.assertIn(geocache.normalize_address(right), self.col.docs["original"]["address_normalized_variants"])
+        self._verified("other", left)
+        geocache.invalidate_snapshot()
+        self.assertNotIn(self._save(left.replace("Private Limited", "Ltd"), names=[]), ("original", "other"))
+
     def test_department_spelling_joins_the_verified_entry_10_m_away(self):
         self._verified("ops", OPERATIONS)
         got = self._save(INWARD)
