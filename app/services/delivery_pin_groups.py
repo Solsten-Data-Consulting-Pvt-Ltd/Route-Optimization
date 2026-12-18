@@ -99,6 +99,7 @@ class Stop:
     group: dict | None
     point: tuple
     address: str
+    cno: str | None = None
 
     @property
     def id(self):
@@ -118,7 +119,10 @@ def _stop(routing, consignment, memo_ids):
         return None
     receiver = dict(consignment.get("receiver") or {})
     receiver["address"] = receiver.get("address") or routing.get("receiverAddress") or ""
-    return _address_stop(receiver, routing, memo_ids)
+    stop = _address_stop(receiver, routing, memo_ids)
+    if stop:
+        stop.cno = consignment.get("cno") or stop.id
+    return stop
 
 
 def _address_stop(receiver, routing, memo_ids):
@@ -293,11 +297,25 @@ def match_review_addresses(labels):
     return result
 
 
+def _conflicting_labels(left, right):
+    # A geocoding address may omit the unit or building on the parcel label.
+    for extract in (_units, BUILDING_NUMBER.findall, ENTRANCE.findall):
+        first, second = set(extract(left.lower())), set(extract(right.lower()))
+        if first and second and first != second:
+            return True
+    return False
+
+
 def _clusters(stops, editing=False):
     """Only accept a candidate if it matches every existing member.
 
     A vague label must never join two conflicting addresses transitively.
     """
+    def score(left, right):
+        if editing and _conflicting_labels(left.address, right.address):
+            return 0
+        return _relationship(left, right)
+
     saved = defaultdict(list)
     for stop in stops:
         if stop.group:
@@ -308,7 +326,7 @@ def _clusters(stops, editing=False):
         not s.entrances, not s.site_numbers, s.sequence or math.inf, s.id,
     )))
     for unit in units:
-        matches = [(index, [_relationship(stop, other) for stop in unit for other in group])
+        matches = [(index, [score(stop, other) for stop in unit for other in group])
                    for index, group in enumerate(clusters)]
         choices = [(min(scores), index) for index, scores in matches if all(scores)]
         strongest = max((score for score, _ in choices), default=0)
@@ -327,7 +345,7 @@ def _clusters(stops, editing=False):
         stop = single[0]
         choices = [group for group in split_reviews
                    if _point_key(stop.point) in _by_pin(group)
-                   and all(_relationship(stop, other) for other in group)]
+                   and all(score(stop, other) for other in group)]
         if len(choices) == 1:
             choices[0].append(single.pop())
 
@@ -383,7 +401,7 @@ def _review(stops):
     pincode_mismatch = _has_pincode_conflict(stops)
     majority = _majority_on_split_pin(stops) if pincode_mismatch else []
     return {
-        "id": _key(sorted((s.id, s.point, s.match["match_key"], s.match["pincode"],
+        "id": _key(sorted((s.id, s.point, s.address, s.match["match_key"], s.match["pincode"],
                            sorted(s.entrances), s.group and s.group["id"]) for s in stops)),
         "label": stops[0].match["match_address"].split(",", 1)[0],
         "parcelCount": len(stops),
@@ -616,7 +634,14 @@ def preview_editable_pins(drs_id):
     reviews = []
     for group in groups:
         review = _review(group)
-        verified = [_cache_pin(cache_id, entry) for cache_id, entry in _matching_verified_entries(group, cache)]
+        by_id = {stop.id: stop for stop in group}
+        for pin in review["pins"]:
+            pin["parcels"] = [
+                {"cno": by_id[cid].cno or cid, "address": by_id[cid].address}
+                for cid in pin["consignmentIds"]
+            ]
+        verified = [_cache_pin(cache_id, entry) for cache_id, entry in _matching_verified_entries(group, cache)
+                    if not any(_conflicting_labels(s.address, entry.get("address_raw") or "") for s in group)]
         majority = _majority_on_split_pin(group)
         reviews.append({
             **review,
@@ -627,7 +652,8 @@ def preview_editable_pins(drs_id):
     return sorted(reviews, key=lambda review: (len(review["pins"]) < 2, review["label"].casefold(), review["id"]))
 
 
-def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None, location=None, source_pin_id=None):
+def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None, location=None,
+                            source_pin_id=None, selected_pin_ids=None):
     client = get_fs_client()
 
     @firestore.transactional
@@ -642,7 +668,15 @@ def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None,
         choices = {pin["id"]: pin for pin in _pin_choices(group)}
         target = choices.get(pin_id)
         selected = group
-        if source_pin_id is not None:
+        if selected_pin_ids is not None:
+            # Bind every source and the destination to the current review in this transaction.
+            chosen = set(selected_pin_ids)
+            if (source_pin_id is not None or len(chosen) < 2 or len(chosen) != len(selected_pin_ids)
+                    or not chosen.issubset(choices) or (pin_id not in chosen if pin_id else not verified_id)):
+                raise StaleGrouping("Select compatible pins and a destination from the current address.")
+            ids = {cid for key in chosen for cid in choices[key]["consignmentIds"]}
+            selected = [stop for stop in group if stop.id in ids]
+        elif source_pin_id is not None:
             source = choices.get(source_pin_id)
             if source is None or source_pin_id == pin_id:
                 raise StaleGrouping("Choose a current source pin and a different destination.")
@@ -657,7 +691,8 @@ def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None,
             entries = {verified_id: doc.to_dict()} if doc.exists else {}
             match = next(_matching_verified_entries(selected, entries), None)
             point = _point(match[1]) if match else None
-            if point != _point(location or {}):
+            if (not match or point != _point(location or {})
+                    or any(_conflicting_labels(s.address, match[1].get("address_raw") or "") for s in selected)):
                 raise StaleGrouping("The verified pin changed. Review the current pin and try again.")
         else:
             point = _point(location or {})
