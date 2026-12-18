@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -86,7 +86,20 @@ class EditDeliveryPinGroupRequest(DeliveryPinGroupRequest):
 
 
 class RelocateDeliveryPinRequest(EditDeliveryPinGroupRequest):
-    sourcePinId: str = Field(min_length=1, max_length=150)
+    sourcePinId: str | None = Field(default=None, min_length=1, max_length=150)
+    selectedPinIds: list[Annotated[str, Field(min_length=1, max_length=150)]] | None = Field(default=None, min_length=2)
+
+    @model_validator(mode="after")
+    def _require_selection(self):
+        ids = self.selectedPinIds
+        if (ids is None) == (self.sourcePinId is None):
+            raise ValueError("Choose a single pin to move or a set of pins to group")
+        if ids is not None:
+            if len(set(ids)) != len(ids) or any(not item.strip() for item in ids):
+                raise ValueError("Select distinct planned pins")
+            if self.pinId not in ids and not self.verifiedCacheId:
+                raise ValueError("Keep a selected pin or choose a matching verified pin")
+        return self
 
 
 class ReviewAddress(BaseModel):

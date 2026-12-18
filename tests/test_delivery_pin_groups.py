@@ -139,6 +139,72 @@ class DeliveryPinGroupTest(unittest.TestCase):
         self.assertEqual(len({group["id"] for group in saved_groups}), 1)
         self.assertIsNone(grouping.routing_group(third.routing))
 
+    def test_editor_returns_parcel_labels_and_separates_conflicting_units(self):
+        stops = [stop(3, PIN_3, entrance=SHAHI + ", Unit 17A"),
+                 stop(4, PIN_13, entrance=SHAHI + ", Unit 17B"),
+                 stop(5, PIN_23, entrance=SHAHI + ", Unit 17-A")]
+        stops[0].cno = "AWB-3"
+        groups = grouping._clusters(stops, editing=True)
+        self.assertEqual([[s.id for s in group] for group in groups], [["3", "5"], ["4"]])
+        with (
+            patch.object(grouping, "get_fs_client"),
+            patch.object(grouping, "_sheet", return_value=("sheet", {})),
+            patch.object(grouping, "_load", return_value=({}, {}, {}, groups)),
+            patch.object(grouping, "_cache_for_clusters", return_value={}),
+        ):
+            pin = grouping.preview_editable_pins("DRS1")[0]["pins"][0]
+            self.assertEqual(pin["parcels"], [{"cno": "AWB-3", "address": stops[0].address}])
+
+    def test_selected_pins_are_saved_together_and_skip_unselected_pins(self):
+        from app.routers.sorting import relocate_pin_editor
+        from app.schemas import RelocateDeliveryPinRequest
+        from pydantic import ValidationError
+        members = [stop(3, PIN_3), stop(4, PIN_3), stop(13, PIN_13), stop(23, PIN_23),
+                   stop(24, (12.92037, 77.67082))]
+        review_id = grouping._review(members)["id"]
+        client = Mock()
+        tx = client.transaction.return_value
+        refs = {s.id: s.id for s in members}
+        with (
+            patch.object(grouping, "get_fs_client", return_value=client),
+            patch.object(grouping.firestore, "transactional", side_effect=lambda callback: callback),
+            patch.object(grouping, "_sheet", return_value=("sheet", {"routingStatus": "IN_EXECUTION"})),
+            patch.object(grouping, "_load", return_value=(refs, {}, {}, [members])),
+        ):
+            for ids in [["3"], ["3", "3"], ["3", "13"], ["3", "23", "unknown"]]:
+                with self.assertRaises(grouping.StaleGrouping):
+                    grouping.edit_delivery_pin_group("DRS1", review_id, selected_pin_ids=ids, pin_id="23")
+            for fields in [{}, {"sourcePinId": "3", "selectedPinIds": ["3", "23"]},
+                           {"selectedPinIds": ["3", "13"]}, {"selectedPinIds": ["23", "23"]}]:
+                with self.assertRaises(ValidationError):
+                    RelocateDeliveryPinRequest(drsId="DRS1", reviewId=review_id, pinId="23", **fields)
+            tx.update.assert_not_called()
+            relocate_pin_editor(RelocateDeliveryPinRequest(drsId="DRS1", reviewId=review_id,
+                                                          selectedPinIds=["3", "13", "23"], pinId="23"))
+        self.assertEqual([call.args[0] for call in tx.update.call_args_list], ["3", "4", "13", "23", "sheet"])
+        self.assertEqual({grouping._point(grouping.routing_group(s.routing)) for s in members[:4]}, {PIN_23})
+        self.assertIsNone(grouping.routing_group(members[-1].routing))
+
+    def test_selection_revalidates_verified_destination_before_writing(self):
+        members = [stop(3, PIN_3), stop(13, PIN_13)]
+        client = Mock()
+        doc = client.collection.return_value.document.return_value.get.return_value
+        point = dict(zip(("latitude", "longitude"), PIN_23))
+        doc.to_dict.return_value = {**point, "verified": True, "address_raw": SHAHI,
+                                    "address_normalized": grouping.normalize_address(SHAHI)}
+        args = dict(selected_pin_ids=["3", "13"], verified_id="verified", review_id=grouping._review(members)["id"])
+        with (
+            patch.object(grouping, "get_fs_client", return_value=client),
+            patch.object(grouping.firestore, "transactional", side_effect=lambda callback: callback),
+            patch.object(grouping, "_sheet", return_value=("sheet", {})),
+            patch.object(grouping, "_load", return_value=({"3": "3", "13": "13"}, {}, {}, [members])),
+        ):
+            with self.assertRaises(grouping.StaleGrouping):
+                grouping.edit_delivery_pin_group("DRS1", location={**point, "longitude": 77}, **args)
+            client.transaction.return_value.update.assert_not_called()
+            grouping.edit_delivery_pin_group("DRS1", location=point, **args)
+        self.assertEqual({grouping._point(grouping.routing_group(s.routing)) for s in members}, {PIN_23})
+
     def test_split_review_keeps_nearby_business_and_other_entrance_separate(self):
         compact = SHAHI.replace("AKR ", "AKR")
         other = SHAHI.replace("Shahi Exports Pvt Ltd", "Medibgnd Enterprises Pvt Ltd")

@@ -113,14 +113,15 @@ def save_pin_editor(payload: EditDeliveryPinGroupRequest):
 
 @router.post("/delivery-pin-groups/relocate")
 def relocate_pin_editor(payload: RelocateDeliveryPinRequest):
-    return _save_pin_editor(payload, source_pin_id=payload.sourcePinId)
+    return _save_pin_editor(payload, source_pin_id=payload.sourcePinId, selected_pin_ids=payload.selectedPinIds)
 
 
-def _save_pin_editor(payload: EditDeliveryPinGroupRequest, *, source_pin_id=None):
+def _save_pin_editor(payload: EditDeliveryPinGroupRequest, *, source_pin_id=None, selected_pin_ids=None):
     try:
         edit_delivery_pin_group(
             payload.drsId, payload.reviewId, pin_id=payload.pinId, verified_id=payload.verifiedCacheId,
             location=payload.location.model_dump() if payload.location else None, source_pin_id=source_pin_id,
+            selected_pin_ids=selected_pin_ids,
         )
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
