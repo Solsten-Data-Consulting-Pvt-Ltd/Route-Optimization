@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from app.schemas import (
     ApplyDeliveryPinGroupRequest, DeliveryPinGroupRequest, EditDeliveryPinGroupRequest,
-    NearbyVerifiedPinsRequest, RelocateDeliveryPinRequest, RunSortingRequest,
+    NearbyVerifiedPinsRequest, RelocateDeliveryPinRequest, RunSortingRequest, StackDeliveryPinsRequest,
 )
 from app.services.delivery_pin_groups import (
     GroupingUnavailable,
@@ -18,6 +18,7 @@ from app.services.delivery_pin_groups import (
     preview_editable_pins,
     preview_split_pins,
     read_nearby_verified_pins,
+    stack_delivery_pins,
 )
 from app.services.sorting import run_sorting_pipeline
 
@@ -109,6 +110,17 @@ def nearby_verified_pins(payload: NearbyVerifiedPinsRequest):
 @router.post("/delivery-pin-groups/edit")
 def save_pin_editor(payload: EditDeliveryPinGroupRequest):
     return _save_pin_editor(payload)
+
+
+@router.post("/delivery-pin-groups/stack")
+def stack_pin_editor(payload: StackDeliveryPinsRequest):
+    try:
+        stack_delivery_pins(payload.drsId, payload.pins, payload.destinationPinId, payload.confirmSameEntrance)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (StaleGrouping, GroupingUnavailable) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "ok"}
 
 
 @router.post("/delivery-pin-groups/relocate")

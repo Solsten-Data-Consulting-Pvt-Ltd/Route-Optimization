@@ -652,6 +652,46 @@ def preview_editable_pins(drs_id):
     return sorted(reviews, key=lambda review: (len(review["pins"]) < 2, review["label"].casefold(), review["id"]))
 
 
+def stack_delivery_pins(drs_id, pins, destination_id, confirmed):
+    """An explicit DRS-only shared entrance can span different address suggestions."""
+    requested = {pin.pinId: pin.reviewId for pin in pins}
+    if len(requested) < 2 or len(requested) != len(pins) or destination_id not in requested:
+        raise StaleGrouping("Choose different stops and include the destination.")
+    if confirmed is not True:
+        raise GroupingUnavailable("Confirm these parcels share one delivery entrance.")
+    client = get_fs_client()
+
+    @firestore.transactional
+    def apply(tx):
+        drs_ref, sheet = _sheet(client, drs_id, tx)
+        if _closed(sheet) or sheet.get("routingStatus") == "OPTIMIZING":
+            raise GroupingUnavailable("This DRS is closed or being optimized.")
+        refs, _, _, groups = _load(client, drs_id, tx, editing=True)
+        selected = []
+        found = set()
+        destination = None
+        for group in groups:
+            if not any(stop.id in requested for stop in group):
+                continue
+            review = _review(group)
+            members = {stop.id: stop for stop in group}
+            for pin in review["pins"]:
+                key = pin["id"]
+                if requested.get(key) != review["id"]:
+                    continue
+                found.add(key)
+                selected.extend(members[cid] for cid in pin["consignmentIds"])
+                if key == destination_id:
+                    destination = members[key].point
+        if found != set(requested) or destination is None:
+            raise StaleGrouping("These stops changed. Review the current pins and try again.")
+        # Never use client coordinates or treat a visually overlapping marker as a member.
+        if _write_group(tx, refs, selected, destination):
+            tx.update(drs_ref, RESET_ROUTE_GEOMETRY)
+
+    apply(client.transaction())
+
+
 def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None, location=None,
                             source_pin_id=None, selected_pin_ids=None):
     client = get_fs_client()

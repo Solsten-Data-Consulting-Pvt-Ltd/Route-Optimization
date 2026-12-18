@@ -155,6 +155,45 @@ class DeliveryPinGroupTest(unittest.TestCase):
             pin = grouping.preview_editable_pins("DRS1")[0]["pins"][0]
             self.assertEqual(pin["parcels"], [{"cno": "AWB-3", "address": stops[0].address}])
 
+    def test_manual_stack_moves_whole_pins_across_reviews_to_exact_destination(self):
+        from app.routers.sorting import stack_pin_editor
+        from app.schemas import StackDeliveryPinsRequest
+        destination = [stop(i, PIN_3) for i in range(5, 9)]
+        source = [stop(i, PIN_13, "Other tenant, same entrance") for i in (29, 30)]
+        extra = stop(40, PIN_23, "Another tenant")
+        untouched = stop(41, PIN_23, "Other tenant, same entrance")
+        groups = [destination, [*source, untouched], [extra]]
+        refs = {s.id: s.id for group in groups for s in group}
+        payload = StackDeliveryPinsRequest(drsId="DRS1", destinationPinId="5", confirmSameEntrance=True,
+                                           pins=[{"pinId": group[0].id, "reviewId": grouping._review(group)["id"]}
+                                                 for group in groups])
+        client = Mock()
+        tx = client.transaction.return_value
+        with (
+            patch.object(grouping, "get_fs_client", return_value=client),
+            patch.object(grouping.firestore, "transactional", side_effect=lambda callback: callback),
+            patch.object(grouping, "_sheet", return_value=("sheet", {"routingStatus": "IN_EXECUTION"})),
+            patch.object(grouping, "_load", return_value=(refs, {}, {}, groups)),
+        ):
+            with self.assertRaises(grouping.GroupingUnavailable):
+                grouping.stack_delivery_pins("DRS1", payload.pins, "5", False)
+            with self.assertRaises(grouping.StaleGrouping):
+                grouping.stack_delivery_pins("DRS1", payload.pins, "41", True)
+            with self.assertRaises(grouping.StaleGrouping):
+                grouping.stack_delivery_pins("DRS1", payload.pins + payload.pins[:1], "5", True)
+            with patch.object(grouping, "_load", return_value=(refs, {}, {}, [destination, source[:1], [extra]])):
+                with self.assertRaises(grouping.StaleGrouping):
+                    grouping.stack_delivery_pins("DRS1", payload.pins, "5", True)
+            tx.update.assert_not_called()
+            self.assertEqual(stack_pin_editor(payload), {"status": "ok"})
+        members = destination + source + [extra]
+        self.assertEqual({grouping._point(grouping.routing_group(s.routing)) for s in members}, {PIN_3})
+        self.assertEqual(len({grouping.routing_group(s.routing)["id"] for s in members}), 1)
+        self.assertIsNone(grouping.routing_group(untouched.routing))
+        self.assertEqual({call.args[0] for call in tx.update.call_args_list}, {s.id for s in members} | {"sheet"})
+        self.assertEqual(grouping._point(source[0].routing), PIN_13)
+        client.collection.assert_not_called()
+
     def test_selected_pins_are_saved_together_and_skip_unselected_pins(self):
         from app.routers.sorting import relocate_pin_editor
         from app.schemas import RelocateDeliveryPinRequest

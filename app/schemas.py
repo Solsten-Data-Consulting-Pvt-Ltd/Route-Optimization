@@ -1,6 +1,6 @@
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 
 class GeocodePreviewRequest(BaseModel):
@@ -100,6 +100,17 @@ class RelocateDeliveryPinRequest(EditDeliveryPinGroupRequest):
             if self.pinId not in ids and not self.verifiedCacheId:
                 raise ValueError("Keep a selected pin or choose a matching verified pin")
         return self
+
+
+class PlannedPinReference(BaseModel):
+    reviewId: str = Field(pattern=r"^[0-9a-f]{24}$")
+    pinId: str = Field(min_length=1, max_length=150)
+
+
+class StackDeliveryPinsRequest(DeliveryPinGroupRequest):
+    destinationPinId: str = Field(min_length=1, max_length=150)
+    pins: list[PlannedPinReference] = Field(min_length=2)
+    confirmSameEntrance: StrictBool
 
 
 class ReviewAddress(BaseModel):
