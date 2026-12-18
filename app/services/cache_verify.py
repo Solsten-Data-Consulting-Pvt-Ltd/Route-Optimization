@@ -40,6 +40,7 @@ from app.db.geocache import (
     verify_cache_group,
 )
 from app.services.address_match import (
+    conflicting_site,
     building_name_conflict, consignment_match_info, is_precise, loose_key, match_key,
 )
 from app.services.geocode_codes import SOURCE_CACHE_FUZZY
@@ -243,7 +244,7 @@ def _names_other_building(entry, address):
     own = entry.get("address_normalized") or ""
     if not own or not address:
         return False
-    return building_name_conflict(
+    return conflicting_site(address, own) or conflicting_site(address, entry.get("address_raw")) or building_name_conflict(
         loose_key(match_key(normalize_address(address))), loose_key(match_key(own)),
     )
 
@@ -567,7 +568,10 @@ def restore(previous):
         # recreating a stub without its address would only add a broken entry.
         invalidate_snapshot()
         return {"id": cache_id, "restored": False, "reason": "entry_missing"}
-    if previous.get("created"):
+    if previous.get("linkedVariants"):
+        ref.update({"address_normalized_variants": firestore.ArrayRemove(previous["linkedVariants"]),
+                    "updated_at": firestore.SERVER_TIMESTAMP})
+    elif previous.get("created"):
         if _used_by_other_rows(cache_id, previous.get("consignmentId")):
             # Other parcels route by this entry now: stop serving it, don't delete.
             ref.update({

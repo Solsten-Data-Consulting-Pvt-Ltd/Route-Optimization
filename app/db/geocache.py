@@ -82,7 +82,8 @@ from app.config import (
 )
 from app.db.clients import get_fs_client
 from app.services.address_match import (
-    ORG_UNIT_WORDS, building_name_conflict, door_numbers, is_precise, loose_key,
+    ORG_UNIT_WORDS, building_name_conflict, conflicting_site, door_numbers, is_precise, loose_key,
+    same_business, site_details,
     match_key, name_match_words, name_words_in_text,
 )
 
@@ -232,6 +233,22 @@ def find_merged_keeper(cache_id: str):
     return (docs[0].id, docs[0].to_dict() or {}) if docs else None
 
 
+def _conflicts(normalized, data):
+    return any(conflicting_site(normalized, data.get(key) or "")
+               for key in ("address_normalized", "address_raw"))
+
+
+def _variant_owner(normalized, *, verified=False):
+    query = _collection().where("address_normalized_variants", "array_contains", normalized)
+    if verified:
+        query = query.where("verified", "==", True)
+    docs = list(query.limit(2).stream())
+    # A spelling attached to two owners is a review case. Never choose by document order.
+    if len(docs) != 1 or _conflicts(normalized, docs[0].to_dict() or {}):
+        return None
+    return docs[0]
+
+
 def find_cache_entry(normalized: str):
     """Find any cache entry for an exact spelling or its variants.
 
@@ -241,16 +258,8 @@ def find_cache_entry(normalized: str):
     if not normalized:
         return None
     docs = list(_collection().where("address_normalized", "==", normalized).limit(1).stream())
-    if not docs:
-        docs = list(
-            _collection()
-            .where("address_normalized_variants", "array_contains", normalized)
-            .limit(1)
-            .stream()
-        )
-    if not docs:
-        return None
-    return docs[0].id, (docs[0].to_dict() or {})
+    doc = docs[0] if docs else _variant_owner(normalized)
+    return (doc.id, doc.to_dict() or {}) if doc else None
 
 
 # A place id is one Google location, but for a road, area or partial match it
@@ -286,14 +295,17 @@ def find_cache_entry_by_place_id_near(place_id: str, result: dict, radius_meters
     if not place_id or not result or not is_precise_place_result(result):
         return None
     latitude, longitude = result.get("latitude"), result.get("longitude")
+    owner = None
     for doc in _collection().where("place_id", "==", place_id).stream():
         data = doc.to_dict() or {}
-        if normalized and _doors_conflict(normalized, data.get("address_normalized") or ""):
+        if normalized and (_conflicts(normalized, data) or _doors_conflict(normalized, data.get("address_normalized") or "")):
             continue
         distance = distance_meters(latitude, longitude, data.get("latitude"), data.get("longitude"))
         if distance is not None and distance <= radius_meters:
-            return doc.id, data
-    return None
+            if owner is not None:
+                return None
+            owner = doc.id, data
+    return owner
 
 
 def _expiry_fields(existing: Optional[dict] = None) -> dict:
@@ -391,16 +403,9 @@ def _exact_lookup(normalized: str):
     # A consolidated multi-spelling entry (see save_to_cache's drs_memo_group
     # reuse below) stores every OTHER spelling it has absorbed here, since
     # its own address_normalized only ever holds the first/canonical one.
-    docs = list(
-        _collection()
-        .where("address_normalized_variants", "array_contains", normalized)
-        .where("verified", "==", True)
-        .limit(1)
-        .stream()
-    )
-    if not docs:
-        return None
-    return docs[0].id, (docs[0].to_dict() or {})
+    doc = _variant_owner(normalized, verified=True)
+    return (doc.id, doc.to_dict() or {}) if doc else None
+
 
 def _is_safe_fuzzy_match(incoming: str, cached: str) -> bool:
     """A fuzzy text score cannot overrule a different building number or name.
@@ -408,6 +413,8 @@ def _is_safe_fuzzy_match(incoming: str, cached: str) -> bool:
     Vague road-only strings are equally unsafe: a high token score there means
     only that two labels name the same road, not the same delivery point.
     """
+    if conflicting_site(incoming, cached):
+        return False
     incoming_key = loose_key(match_key(incoming))
     cached_key = loose_key(match_key(cached))
     if not is_precise(incoming_key) or not is_precise(cached_key):
@@ -437,20 +444,25 @@ def _fuzzy_lookup(normalized: str):
         return None
 
     candidates = {doc_id: data.get("address_normalized") or "" for doc_id, data in entries}
-    matches = process.extract(
+    matches = process.extract_iter(
         normalized,
         candidates,
         scorer=fuzz.token_sort_ratio,
         processor=utils.default_process,
         score_cutoff=GEOCODE_CACHE_FUZZY_THRESHOLD,
     )
-    for _matched_text, score, doc_id in matches:
-        data = next(d for i, d in entries if i == doc_id)
-        if not _is_safe_fuzzy_match(normalized, data.get("address_normalized") or ""):
+    by_id = dict(entries)
+    owner = None
+    for _matched_text, _score, doc_id in matches:
+        data = by_id[doc_id]
+        if _conflicts(normalized, data) or not _is_safe_fuzzy_match(normalized, data.get("address_normalized") or ""):
             continue
-        logger.info("Fuzzy geocode cache hit (score=%.1f) for '%s'", score, normalized[:60])
-        return doc_id, data
-    return None  # cache miss -> caller falls through to places_search_address()
+        # A weak label can fit two entrances. Never turn their query order
+        # into a permanent spelling on one of them.
+        if owner is not None:
+            return None
+        owner = doc_id, data
+    return owner
 
 
 def _entry_text(data: dict) -> str:
@@ -477,7 +489,7 @@ def _usable_names(match_names, landmark=None):
 SAME_BUILDING_RADIUS_METERS = 50
 
 
-def _same_building_nearby(match_names, landmark, geocode_result, requested_pin, normalized):
+def _same_building_nearby(match_names, landmark, geocode_result, requested_pin, normalized, label=None):
     """(doc_id, data) of the ONE verified entry this new spelling belongs to, or None.
 
     A label that starts with a department or shop name ("INWARD DEPT, Ujjivan
@@ -494,7 +506,8 @@ def _same_building_nearby(match_names, landmark, geocode_result, requested_pin, 
     """
     names = _usable_names(match_names, landmark)
     latitude, longitude = (geocode_result or {}).get("latitude"), (geocode_result or {}).get("longitude")
-    if not names or latitude is None or longitude is None:
+    details = site_details(normalized)
+    if (not names and not (details[1] or details[3])) or latitude is None or longitude is None:
         return None
     new_key = loose_key(match_key(normalized))
     hits = []
@@ -502,14 +515,22 @@ def _same_building_nearby(match_names, landmark, geocode_result, requested_pin, 
         gap = distance_meters(latitude, longitude, data.get("latitude"), data.get("longitude"))
         if gap is None or gap > SAME_BUILDING_RADIUS_METERS:
             continue
-        if requested_pin:
-            entry_pins = _label_evidence_pincodes(data)
-            if entry_pins and requested_pin not in entry_pins:
-                continue
-        text = _entry_text(data)
-        if not any(name_words_in_text(words, text) for words in names):
+        entry_pins = _label_evidence_pincodes(data)
+        if requested_pin and entry_pins and requested_pin not in entry_pins:
             continue
-        entry_key = loose_key(match_key(data.get("address_normalized") or ""))
+        if _conflicts(normalized, data):
+            continue
+        saved = data.get("address_normalized") or ""
+        text = _entry_text(data)
+        # Only extend reuse beyond the existing name check with a matching
+        # company, postal evidence and a complete shared unit or plot identifier.
+        anchored = (requested_pin and requested_pin in entry_pins and (details[1] or details[3])
+                    and details == site_details(saved) and same_business(label or normalized, data.get("address_raw")))
+        if not anchored and not any(name_words_in_text(words, text) for words in names):
+            continue
+        if _doors_conflict(normalized, saved):
+            continue
+        entry_key = loose_key(match_key(saved))
         if building_name_conflict(new_key, entry_key, ignore=ORG_UNIT_WORDS):
             continue
         hits.append((doc_id, data))
@@ -521,7 +542,7 @@ def _same_building_nearby(match_names, landmark, geocode_result, requested_pin, 
     return hits[0]
 
 
-def _name_lookup(match_names, requested_pin=None, landmark=None):
+def _name_lookup(match_names, requested_pin=None, landmark=None, normalized=None):
     """Building-name match against VERIFIED entries, after exact and fuzzy miss.
 
     For labels whose text is too different from a cached label for the fuzzy
@@ -558,6 +579,12 @@ def _name_lookup(match_names, requested_pin=None, landmark=None):
             matches.append((doc_id, data))
     if not matches:
         return None
+
+    if normalized:
+        matches = [(key, entry) for key, entry in matches if not _conflicts(normalized, entry)
+                   and not _doors_conflict(normalized, entry.get("address_normalized") or "")]
+        if len(matches) != 1:
+            return None
 
     for _id_a, a in matches:
         for _id_b, b in matches:
@@ -651,6 +678,8 @@ def get_cached_geocode_with_outcome(
         return None, "miss"
 
     hit = _exact_lookup(normalized)
+    if hit and _conflicts(normalized, hit[1]):
+        hit = None
     outcome = "exact_hit"
     by_name = False
     if not hit:
@@ -658,7 +687,7 @@ def get_cached_geocode_with_outcome(
         outcome = "fuzzy_hit"
     if not hit and name_match:
         pin_match = PINCODE_RE.search(address or "") or PINCODE_RE.search(key_str or "")
-        hit = _name_lookup(match_names, pin_match.group(0) if pin_match else None, landmark)
+        hit = _name_lookup(match_names, pin_match.group(0) if pin_match else None, landmark, normalized)
         by_name = bool(hit)
         if hit:
             logger.info("Name cache hit for '%s' -> entry %s (names %s)",
@@ -667,17 +696,17 @@ def get_cached_geocode_with_outcome(
         return None, "miss"
 
     doc_id, data = hit
+    result = _result_from_cache(data, address, outcome=outcome, normalized=normalized)
     try:
         _collection().document(doc_id).update({
             "hit_count": firestore.Increment(1),
             "last_hit_at": firestore.SERVER_TIMESTAMP,
         })
-        if outcome == "fuzzy_hit" and not by_name:
+        if outcome == "fuzzy_hit" and not by_name and result["pincode_match"]:
             _record_variant(_collection().document(doc_id), normalized)
     except Exception:
         logger.exception("Geocode cache hit_count update failed")
 
-    result = _result_from_cache(data, address, outcome=outcome, normalized=normalized)
     return (result, outcome, doc_id) if include_cache_id else (result, outcome)
 
 
@@ -791,8 +820,9 @@ def save_to_cache(
         # "same place" decision - this doesn't need to re-derive it from
         # text similarity, which is all cache_key()/_fuzzy_lookup() alone
         # could ever do.
-        siblings = _docs_by_group(drs_memo_group)
-        if siblings:
+        siblings = [doc for doc in _docs_by_group(drs_memo_group)
+                    if not _conflicts(normalized, doc.to_dict() or {})]
+        if len(siblings) == 1:
             # address_normalized/address_raw/geocode_address_raw are left
             # OUT of this update on purpose. A Firestore document's id is
             # fixed at creation - here, cache_key() of whichever spelling
@@ -860,24 +890,19 @@ def save_to_cache(
     # spelling hashed to, which is never `cache_key(normalized)` for a
     # variant spelling - so without this check, every such write would
     # wrongly create a fresh duplicate here every single time.
-    variant_matches = list(
-        _collection()
-        .where("address_normalized_variants", "array_contains", normalized)
-        .limit(1)
-        .stream()
-    )
-    if variant_matches:
-        variant_data = variant_matches[0].to_dict()
+    variant = _variant_owner(normalized)
+    if variant:
+        variant_data = variant.to_dict()
         sibling_payload = {
             k: v for k, v in _update_payload(payload, variant_data).items()
             if k not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
-        variant_matches[0].reference.update(
+        variant.reference.update(
             {**sibling_payload, **group_update, **label_update,
              **_expiry_fields(variant_data)}
         )
-        _record_variant(variant_matches[0].reference, normalized)
-        return variant_matches[0].id
+        _record_variant(variant.reference, normalized)
+        return variant.id
 
     # Places occasionally returns several spellings for exactly the same
     # physical location. Avoid one cache doc per spelling when place-id and
@@ -905,9 +930,11 @@ def save_to_cache(
     # "Operations Department, Ujjivan ..."): add it as a variant of that entry.
     # The entry's pin and Google details are left as they are.
     pin_match = PINCODE_RE.search(address or "") or PINCODE_RE.search(key_str or "")
-    same_building = _same_building_nearby(
+    # The correction API needs a distinct owner and undo snapshot. Only
+    # explicit Address Review choices may link it to a nearby verified pin.
+    same_building = source != "verified" and _same_building_nearby(
         match_names, landmark, geocode_result,
-        pin_match.group(0) if pin_match else None, normalized,
+        pin_match.group(0) if pin_match else None, normalized, label=key_str,
     )
     if same_building:
         building_id, building_data = same_building

@@ -124,6 +124,9 @@ class MatchReviewAddressesRequest(BaseModel):
 
 
 class SavedPinLabel(BaseModel):
+    latitude: float | None = Field(None, ge=-90, le=90)
+    longitude: float | None = Field(None, ge=-180, le=180)
+    sharedSpelling: bool = False
     address: str = Field(min_length=1)
     normalized: str = Field(min_length=1)
     pincode: str = ""
@@ -138,11 +141,13 @@ class ReviewDelivery(DeliveryLocation):
 
 
 class ReviewPinsRequest(BaseModel):
-    deliveries: list[ReviewDelivery] = Field(min_length=2)
+    deliveries: list[ReviewDelivery] = Field(min_length=1)
+    checkNearby: bool = False
     correction: DeliveryLocation | None = None
 
 
 class ApplyReviewPinsRequest(ReviewPinsRequest):
+    reuseRevision: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
     actor: str = Field(min_length=1)
 
