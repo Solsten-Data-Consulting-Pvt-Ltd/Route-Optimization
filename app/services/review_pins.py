@@ -113,7 +113,21 @@ def _plan(request):
                      "newPins": sum(pin["creating"] for pin in pins.values())}
 
 
-def _nearby_options(targets, point, revision):
+def _reuse_blocker(new, data, saved, incoming, results, raw, allow_possible):
+    """Why a nearby verified pin cannot take this delivery's spelling, or None when it can."""
+    if not new:
+        return "has_history"
+    if not all(label.pincode and label.pincode == saved.pincode for label in incoming):
+        return "pincode"
+    if any(verify._names_other_building(data, label.normalized) for label in incoming):
+        return "other_building"
+    if not allow_possible and not all(result == "strong" or same_business(label.address, raw)
+                                      for label, result in zip(incoming, results)):
+        return "weak_match"
+    return None
+
+
+def _nearby_options(targets, point, revision, allow_possible=False):
     """Propose existing verified locations without ever overwriting a different owner."""
     owned = {target.cache_id for target in targets}
     labels = set()
@@ -143,10 +157,10 @@ def _nearby_options(targets, point, revision):
             continue
         option = {"address": raw, "latitude": saved.latitude, "longitude": saved.longitude,
                   "distanceMeters": round(gap)}
-        if new and all(label.pincode and label.pincode == saved.pincode and
-                       (result == "strong" or same_business(label.address, raw)) and
-                       not verify._names_other_building(data, label.normalized)
-                       for label, result in zip(incoming, results)):
+        blocked = _reuse_blocker(new, data, saved, incoming, results, raw, allow_possible)
+        if blocked:
+            option["reuseBlockedBy"] = blocked
+        else:
             option["reuseRevision"] = sha256(json.dumps(
                 [revision, key, option, saved.normalized], sort_keys=True).encode()).hexdigest()
         yield key, data, option
@@ -156,7 +170,7 @@ def preview(request):
     targets, plan = _plan(request)
     if request.checkNearby and request.correction and all(t.address for t in targets):
         plan["nearbyMatches"] = [option for _, _, option in
-                                 _nearby_options(targets, request.correction, plan["revision"])]
+                                 _nearby_options(targets, request.correction, plan["revision"], request.allowPossibleReuse)]
     return plan
 
 
@@ -244,7 +258,8 @@ def apply(request):
     if request.reuseRevision:
         if not request.correction:
             raise Changed()
-        reuse = next((item for item in _nearby_options(targets, request.correction, plan["revision"])
+        reuse = next((item for item in _nearby_options(targets, request.correction, plan["revision"],
+                                                       request.allowPossibleReuse)
                       if item[2].get("reuseRevision") == request.reuseRevision), None)
         if not reuse:
             raise Changed()

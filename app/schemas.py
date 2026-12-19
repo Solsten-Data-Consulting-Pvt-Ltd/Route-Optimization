@@ -145,6 +145,9 @@ class ReviewDelivery(DeliveryLocation):
 class ReviewPinsRequest(BaseModel):
     deliveries: list[ReviewDelivery] = Field(min_length=1)
     checkNearby: bool = False
+    # An admin has judged that a nearby verified pin is the same place. Allows reusing it when the match is only
+    # "possible"; every other safety rule (owner, postcode, different gate or building) still applies.
+    allowPossibleReuse: bool = False
     correction: DeliveryLocation | None = None
 
 
