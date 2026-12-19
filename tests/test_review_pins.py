@@ -167,6 +167,38 @@ class VerifiedPinReuseTest(unittest.TestCase):
         receiver["address"] = self.address.replace("17A", "17B")
         self.assertEqual(review_pins.preview(self.request)["nearbyMatches"], [])
 
+    def test_admin_can_allow_a_possible_match_and_every_other_rule_still_blocks(self):
+        # A weak label match: no business name on the delivery, so only an admin can vouch for it.
+        self.target.consignment["receiver"]["address"] = "Unit 17A, Sarjapur Road, Bengaluru 560102"
+        allow = self.request.model_copy(update={"allowPossibleReuse": True})
+        with patch.object(review_pins, "match_saved_pin_pairs", return_value=["possible"]):
+            option, = review_pins.preview(self.request)["nearbyMatches"]
+            self.assertEqual(option["reuseBlockedBy"], "weak_match")
+            self.assertNotIn("reuseRevision", option)
+            plan = review_pins.preview(allow)
+            option, = plan["nearbyMatches"]
+            self.assertIn("reuseRevision", option)
+            self.assertNotIn("reuseBlockedBy", option)
+            # The same revision is accepted only with the same permission.
+            self.assertEqual(
+                [item[2].get("reuseRevision") for item in
+                 review_pins._nearby_options([self.target], allow.correction, plan["revision"], True)],
+                [option["reuseRevision"]])
+            self.assertNotIn("reuseRevision", next(review_pins._nearby_options(
+                [self.target], allow.correction, plan["revision"], False))[2])
+            # Permission never overrides an existing owner, a missing postcode or another building.
+            self.target.entry = {"verified": True}
+            option, = review_pins.preview(allow)["nearbyMatches"]
+            self.assertEqual(option["reuseBlockedBy"], "has_history")
+            self.target.entry = None
+            self.target.consignment["receiver"]["address"] = "Unit 17A, Sarjapur Road, Bengaluru 560103"
+            option, = review_pins.preview(allow)["nearbyMatches"]
+            self.assertEqual(option["reuseBlockedBy"], "pincode")
+            self.target.consignment["receiver"]["address"] = self.address
+            with patch.object(review_pins.verify, "_names_other_building", return_value=True):
+                option, = review_pins.preview(allow)["nearbyMatches"]
+            self.assertEqual(option["reuseBlockedBy"], "other_building")
+
 
 class PinPreviewTest(unittest.TestCase):
     def setUp(self):
