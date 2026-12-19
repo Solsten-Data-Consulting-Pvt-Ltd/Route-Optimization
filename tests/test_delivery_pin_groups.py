@@ -258,6 +258,34 @@ class DeliveryPinGroupTest(unittest.TestCase):
         self.assertEqual({grouping._point(grouping.routing_group(s.routing)) for s in members[:4]}, {PIN_23})
         self.assertIsNone(grouping.routing_group(members[-1].routing))
 
+    def test_free_drop_moves_selected_pins_only_to_a_confirmed_new_point(self):
+        from app.routers.sorting import relocate_pin_editor
+        from app.schemas import RelocateDeliveryPinRequest
+        from pydantic import ValidationError
+        members = [stop(3, PIN_3), stop(13, PIN_13), stop(23, PIN_23)]
+        review_id = grouping._review(members)["id"]
+        client = Mock()
+        tx = client.transaction.return_value
+        refs = {s.id: s.id for s in members}
+        location = {"latitude": 12.91, "longitude": 77.64}
+        args = dict(drsId="DRS1", reviewId=review_id, selectedPinIds=["3", "13"], location=location)
+        with self.assertRaises(ValidationError):
+            RelocateDeliveryPinRequest(**args)
+        with (
+            patch.object(grouping, "get_fs_client", return_value=client),
+            patch.object(grouping.firestore, "transactional", side_effect=lambda callback: callback),
+            patch.object(grouping, "_sheet", return_value=("sheet", {})),
+            patch.object(grouping, "_load", return_value=(refs, {}, {}, [members])),
+        ):
+            with self.assertRaises(grouping.StaleGrouping):
+                grouping.edit_delivery_pin_group("DRS1", review_id, selected_pin_ids=["3", "13"], location=location)
+            tx.update.assert_not_called()
+            relocate_pin_editor(RelocateDeliveryPinRequest(**args, confirmSameEntrance=True))
+        self.assertEqual([call.args[0] for call in tx.update.call_args_list], ["3", "13", "sheet"])
+        self.assertEqual({grouping._point(grouping.routing_group(s.routing)) for s in members[:2]}, {(12.91, 77.64)})
+        self.assertIsNone(grouping.routing_group(members[2].routing))
+        client.collection.assert_not_called()
+
     def test_selection_revalidates_verified_destination_before_writing(self):
         members = [stop(3, PIN_3), stop(13, PIN_13)]
         client = Mock()

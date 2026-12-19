@@ -682,7 +682,7 @@ def stack_delivery_pins(drs_id, pins, destination_id, confirmed):
 
 
 def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None, location=None,
-                            source_pin_id=None, selected_pin_ids=None, parcel_ids=None):
+                            source_pin_id=None, selected_pin_ids=None, parcel_ids=None, confirmed=False):
     client = get_fs_client()
 
     @firestore.transactional
@@ -712,8 +712,9 @@ def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None,
             # Bind every source and the destination to the current review in this transaction.
             chosen = set(selected_pin_ids)
             if (source_pin_id is not None or len(chosen) < 2 or len(chosen) != len(selected_pin_ids)
-                    or not chosen.issubset(choices) or (pin_id not in chosen if pin_id else not verified_id)):
-                raise StaleGrouping("Select compatible pins and a destination from the current address.")
+                    or not chosen.issubset(choices) or (pin_id and pin_id not in chosen)
+                    or (not pin_id and not verified_id and confirmed is not True)):
+                raise StaleGrouping("Select compatible pins and confirm their destination.")
             ids = {cid for key in chosen for cid in choices[key]["consignmentIds"]}
             selected = [stop for stop in group if stop.id in ids]
         elif source_pin_id is not None:
