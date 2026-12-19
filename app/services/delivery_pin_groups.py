@@ -455,9 +455,9 @@ def _automatic_pin(stops, cache):
     return None
 
 
-def _write_group(tx, refs, stops, point):
+def _write_group(tx, refs, stops, point, *, split_id=None):
     old_ids = {s.group["id"] for s in stops if s.group}
-    group_id = next(iter(old_ids)) if len(old_ids) == 1 else _key(sorted(s.id for s in stops))
+    group_id = split_id or (next(iter(old_ids)) if len(old_ids) == 1 else _key(sorted(s.id for s in stops)))
     for stop in stops:
         raw = stop.routing
         group = {
@@ -636,6 +636,10 @@ def preview_editable_pins(drs_id):
     return sorted(reviews, key=lambda review: (len(review["pins"]) < 2, review["label"].casefold(), review["id"]))
 
 
+def _record_pin_edit(tx, drs_ref):
+    tx.update(drs_ref, {**RESET_ROUTE_GEOMETRY, "pinEditsSinceOptimize": firestore.Increment(1)})
+
+
 def stack_delivery_pins(drs_id, pins, destination_id, confirmed):
     """An explicit DRS-only shared entrance can span different address suggestions."""
     requested = {pin.pinId: pin.reviewId for pin in pins}
@@ -670,14 +674,15 @@ def stack_delivery_pins(drs_id, pins, destination_id, confirmed):
         if found != set(requested) or destination is None:
             raise StaleGrouping("These stops changed. Review the current pins and try again.")
         # Never use client coordinates or treat a visually overlapping marker as a member.
-        if _write_group(tx, refs, selected, destination):
-            tx.update(drs_ref, RESET_ROUTE_GEOMETRY)
+        # Even coincident stops may become one visit for the first time.
+        _write_group(tx, refs, selected, destination)
+        _record_pin_edit(tx, drs_ref)
 
     apply(client.transaction())
 
 
 def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None, location=None,
-                            source_pin_id=None, selected_pin_ids=None):
+                            source_pin_id=None, selected_pin_ids=None, parcel_ids=None):
     client = get_fs_client()
 
     @firestore.transactional
@@ -692,7 +697,18 @@ def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None,
         choices = {pin["id"]: pin for pin in _pin_choices(group)}
         target = choices.get(pin_id)
         selected = group
-        if selected_pin_ids is not None:
+        split_id = None
+        if parcel_ids is not None:
+            source = choices.get(source_pin_id)
+            ids = set(parcel_ids)
+            point = _point(location or {})
+            if (not source or not ids or len(ids) != len(parcel_ids) or not ids < set(source["consignmentIds"])
+                    or selected_pin_ids is not None or pin_id or verified_id or not point
+                    or _point_key(point) in _by_pin(group)):
+                raise StaleGrouping("Choose part of one stop and a new location for those parcels.")
+            selected = [stop for stop in group if stop.id in ids]
+            split_id = _key(["split", review_id, sorted(ids)])
+        elif selected_pin_ids is not None:
             # Bind every source and the destination to the current review in this transaction.
             chosen = set(selected_pin_ids)
             if (source_pin_id is not None or len(chosen) < 2 or len(chosen) != len(selected_pin_ids)
@@ -722,7 +738,7 @@ def edit_delivery_pin_group(drs_id, review_id, *, pin_id=None, verified_id=None,
             point = _point(location or {})
         if point is None:
             raise StaleGrouping("Choose a valid destination for these parcels.")
-        if _write_group(tx, refs, selected, point):
-            tx.update(drs_ref, RESET_ROUTE_GEOMETRY)
+        if _write_group(tx, refs, selected, point, split_id=split_id):
+            _record_pin_edit(tx, drs_ref)
 
     apply(client.transaction())

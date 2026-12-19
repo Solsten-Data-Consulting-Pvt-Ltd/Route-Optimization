@@ -104,6 +104,13 @@ class RelocateDeliveryPinRequest(EditDeliveryPinGroupRequest):
         return self
 
 
+class SplitDeliveryPinRequest(DeliveryPinGroupRequest):
+    reviewId: str = Field(pattern=r"^[0-9a-f]{24}$")
+    sourcePinId: str = Field(min_length=1, max_length=150)
+    parcelIds: list[Annotated[str, Field(min_length=1, max_length=150)]] = Field(min_length=1)
+    location: DeliveryLocation
+
+
 class PlannedPinReference(BaseModel):
     reviewId: str = Field(pattern=r"^[0-9a-f]{24}$")
     pinId: str = Field(min_length=1, max_length=150)
