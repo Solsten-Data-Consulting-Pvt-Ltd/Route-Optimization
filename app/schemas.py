@@ -6,6 +6,8 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 class GeocodePreviewRequest(BaseModel):
     receiverName: Optional[str] = None
     receiverAddress: str
+    # Optional evidence for same-place matching within a DRS, never sent to Places.
+    receiverPhone: Optional[str] = None
     # Optional: lets the preview reuse a pin already resolved for the same
     # receiver/place in this DRS. With consignmentId the backend reads
     # receiver.phone / fullAddress from the consignment itself.

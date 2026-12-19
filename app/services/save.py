@@ -30,7 +30,7 @@ from app.services.address import (
     extract_pincode,
     normalize_to_single_line,
 )
-from app.services.address_match import consignment_match_info, match_info_from_address
+from app.services.address_match import consignment_match_info
 from app.services.geocoding import (
     derive_exception_flag,
     derive_is_commercial,
@@ -210,6 +210,9 @@ def _memo_hit(drs_id, entry_id, entry, reason, address, lookup_address, consignm
             classification = (_pincode_resolution(result, codes.CONFIDENT), codes.SOURCE_MEMO)
     logger.info("DRS memo hit (%s, source=%s) drs=%s for '%s'",
                 reason, entry.get("source"), drs_id, address[:80])
+    # A scan may be cancelled or retaken. Only link spellings and phones on save.
+    if not consignment_id:
+        return result, None, None, "drs_hit", classification
     cache_id = entry.get("cache_id")
     _safe(drs_memo.link, drs_id, entry_id,
           lookup_address=lookup_address, consignment_id=consignment_id,
@@ -299,7 +302,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
 
     if cached:
         logger.info("Geocode cache hit for '%s'", address[:80])
-        if use_memo:
+        if use_memo and consignment_id:
             # Same place already in this DRS's memo under another spelling
             # (e.g. "Unit 17" vs "Unit -17 AKR, #18/2A")? Join that entry
             # instead of opening a second memo group for one place. The
@@ -341,7 +344,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
                       else codes.resolution_for_error(error_code))
         source = codes.SOURCE_PLACES if geocode_result else None
 
-    if geocode_result:
+    if geocode_result and consignment_id:
         # A pre-save preview with no consignment remains side-effect-free.
         # Every real save, including a consignment that has not yet been put
         # in a DRS, receives an owner cache id for routing/audit purposes.
@@ -373,7 +376,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
             _safe(drs_memo.remember, drs_id, match_info, geocode_result, drs_memo.SOURCE_API,
                   lookup_address=lookup_address, consignment_id=consignment_id,
                   cache_id=cache_id, entries=memo_entries, doubt=doubt)
-        elif consignment_id:
+        else:
             try:
                 cache_id = _cache_id(save_to_cache(
                     address, geocode_result, lookup_address=lookup_address,
@@ -394,13 +397,14 @@ def _preview_match_context(receiver_address, drs_id, consignment_id):
     return drs, info
 
 
-def _preview_context(receiver_address, drs_id, consignment_id):
+def _preview_context(receiver_address, drs_id, consignment_id,
+                     address_components=None, receiver_phone=None):
     """(drs_id, match_info, address_components) for a scan preview.
 
     With a consignmentId the consignment document supplies receiver.phone,
     receiver.fullAddress and addressComponent (and drsId, if not given). With
-    only a drsId the scanned address text is used. With neither, the DRS memo
-    is skipped.
+    only a drsId, use the current scan's address, OCR parts and optional phone
+    with the same matching rules as save. With neither, skip the DRS memo.
     """
     if consignment_id:
         try:
@@ -415,19 +419,23 @@ def _preview_context(receiver_address, drs_id, consignment_id):
             receiver = data.get("receiver") or {}
             return drs_id, consignment_match_info(receiver), _components_of(receiver)
     if drs_id:
-        return drs_id, match_info_from_address(receiver_address), None
+        return drs_id, consignment_match_info({
+            "address": receiver_address,
+            "addressComponents": address_components,
+            "phone": receiver_phone,
+        }), None
     return None, None, None
 
 
 def preview_geocode(receiver_name, receiver_address, drs_id=None, consignment_id=None,
-                    address_components=None):
+                    address_components=None, receiver_phone=None):
     """Cache-first, Places-on-miss lookup with no BigQuery/Firestore
     consignments_routing side effects — used to show a pin before a
     consignment is saved.
 
     Normalises and builds the address exactly like save_consignments_pipeline's
-    per-row geocode step, so a preview and the eventual save agree. A fresh
-    Places hit is still written to geocode_cache by _geocode(), as today.
+    per-row geocode step. An unsaved scan can read the DRS memo but cannot
+    add a new pin or link a spelling to the memo before Save Delivery.
 
     The response carries the classification (resolution, source, pincode) so
     the executive's accepted pin can send it back with the save. Doubtful
@@ -445,6 +453,7 @@ def preview_geocode(receiver_name, receiver_address, drs_id=None, consignment_id
 
     memo_drs_id, match_info, doc_components = _preview_context(
         receiver_address, (drs_id or "").strip() or None, (consignment_id or "").strip() or None,
+        address_components=address_components, receiver_phone=receiver_phone,
     )
 
     use_v2 = _use_v2()
