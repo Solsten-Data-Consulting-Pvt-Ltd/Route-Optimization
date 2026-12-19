@@ -126,7 +126,8 @@ def stack_pin_editor(payload: StackDeliveryPinsRequest):
 
 @router.post("/delivery-pin-groups/relocate")
 def relocate_pin_editor(payload: RelocateDeliveryPinRequest):
-    return _save_pin_editor(payload, source_pin_id=payload.sourcePinId, selected_pin_ids=payload.selectedPinIds)
+    return _save_pin_editor(payload, source_pin_id=payload.sourcePinId, selected_pin_ids=payload.selectedPinIds,
+                            confirmed=payload.confirmSameEntrance)
 
 
 @router.post("/delivery-pin-groups/split")
@@ -135,13 +136,13 @@ def split_pin_editor(payload: SplitDeliveryPinRequest):
 
 
 def _save_pin_editor(payload: EditDeliveryPinGroupRequest | SplitDeliveryPinRequest, *,
-                     source_pin_id=None, selected_pin_ids=None, parcel_ids=None):
+                     source_pin_id=None, selected_pin_ids=None, parcel_ids=None, confirmed=False):
     try:
         edit_delivery_pin_group(
             payload.drsId, payload.reviewId, pin_id=getattr(payload, "pinId", None),
             verified_id=getattr(payload, "verifiedCacheId", None),
             location=payload.location.model_dump() if payload.location else None, source_pin_id=source_pin_id,
-            selected_pin_ids=selected_pin_ids, parcel_ids=parcel_ids,
+            selected_pin_ids=selected_pin_ids, parcel_ids=parcel_ids, confirmed=confirmed,
         )
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error

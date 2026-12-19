@@ -88,6 +88,7 @@ class EditDeliveryPinGroupRequest(DeliveryPinGroupRequest):
 
 
 class RelocateDeliveryPinRequest(EditDeliveryPinGroupRequest):
+    confirmSameEntrance: StrictBool = False
     sourcePinId: str | None = Field(default=None, min_length=1, max_length=150)
     selectedPinIds: list[Annotated[str, Field(min_length=1, max_length=150)]] | None = Field(default=None, min_length=2)
 
@@ -99,8 +100,10 @@ class RelocateDeliveryPinRequest(EditDeliveryPinGroupRequest):
         if ids is not None:
             if len(set(ids)) != len(ids) or any(not item.strip() for item in ids):
                 raise ValueError("Select distinct planned pins")
-            if self.pinId not in ids and not self.verifiedCacheId:
-                raise ValueError("Keep a selected pin or choose a matching verified pin")
+            if self.pinId and self.pinId not in ids:
+                raise ValueError("Keep a selected pin")
+            if self.location and not self.verifiedCacheId and not self.confirmSameEntrance:
+                raise ValueError("Confirm these parcels share the new entrance")
         return self
 
 
