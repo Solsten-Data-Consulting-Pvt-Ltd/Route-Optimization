@@ -2,6 +2,8 @@
 
 import logging
 
+from google.cloud import firestore
+
 from app.config import FIRESTORE_BATCH_SIZE
 from app.db.clients import get_fs_client
 
@@ -333,11 +335,51 @@ def set_routing_cache_metadata(metadata_by_consignment):
     return count
 
 
-def upsert_routing_from_sorting(rows):
+class StaleOptimization(RuntimeError):
+    """The caller no longer owns this DRS optimization."""
+
+
+def check_optimization(sheet, run_id):
+    current = sheet.get("optimizationRunId")
+    if not current and not run_id:
+        return  # Sheets started by the previous API have no run ID.
+    if current != run_id or sheet.get("routingStatus") != "OPTIMIZING":
+        raise StaleOptimization("This optimization is no longer active.")
+
+
+def require_current_optimization(drs_id, run_id, tx=None):
+    snapshot = get_fs_client().collection("drs_sheets").document(drs_id).get(transaction=tx)
+    if not snapshot.exists:
+        raise StaleOptimization("This DRS no longer exists.")
+    check_optimization(snapshot.to_dict(), run_id)
+
+
+def upsert_routing_from_sorting(rows, *, drs_id=None, run_id=None, solved_ids=()):
     """Post-sorting sync: sequencing/grouping fields only. Leaves the geocode
     provenance fields AND the location/override fields (latitude, longitude,
     locationOverridden, overriddenBy, overriddenAt, plannedLatitude,
     plannedLongitude) written by the save pipeline untouched — the writes
     are merges, and _base_routing_doc deliberately omits those keys so a
     route re-optimize can never revert a manual pin correction."""
-    return _commit_in_batches(rows, _base_routing_doc)
+    if not drs_id:
+        if run_id:
+            raise StaleOptimization("Missing DRS for this optimization.")
+        return _commit_in_batches(rows, _base_routing_doc)
+
+    client = get_fs_client()
+    routing = client.collection(ROUTING_COLLECTION)
+
+    @firestore.transactional
+    def commit(tx, batch):
+        require_current_optimization(drs_id, run_id, tx)
+        for row in batch:
+            if row.drsId != drs_id:
+                raise StaleOptimization("Routing row belongs to another DRS.")
+            fields = _base_routing_doc(row)
+            if run_id and solved_ids and row.sorting_id in solved_ids:
+                fields["optimizationRunId"] = run_id
+            tx.set(routing.document(row.consignmentId), fields, merge=True)
+
+    for i in range(0, len(rows), FIRESTORE_BATCH_SIZE):
+        commit(client.transaction(), rows[i:i + FIRESTORE_BATCH_SIZE])
+    return len(rows)

@@ -1,14 +1,12 @@
 """BigQuery reads and writes for consignments_routing."""
 
 import logging
-from datetime import datetime, timezone
 
 from google.cloud import bigquery
 
 from app.config import (
     GEOCODING_SOURCE,
     MAX_ROWS_PER_MERGE,
-    MAX_ROWS_PER_UPDATE,
     STRUCTURED_TABLE_REF,
     TABLE_REF,
 )
@@ -343,6 +341,8 @@ def fetch_active_rows_for_drs(drs_no):
     query = f"""
         SELECT
             C.sorting_id,
+            C.updated_at,
+            C.drsId,
             C.consignmentId,
             C.drsNo,
             S.status,
@@ -395,41 +395,52 @@ def fetch_assigned_rows_for_drs(drs_no):
 
 
 def write_group_assignments(updates):
-    """Writes the solved route back onto the existing rows (matched by
-    sorting_id, which already exists from the save pipeline — this is a plain
-    UPDATE, not an upsert, since these rows are guaranteed to exist)."""
+    """Write one batch only against the row versions read before solving."""
     if not updates:
         return
 
-    now = datetime.now(timezone.utc).isoformat()
-    bq_client = get_bq_client()
-
-    for i in range(0, len(updates), MAX_ROWS_PER_UPDATE):
-        batch = updates[i:i + MAX_ROWS_PER_UPDATE]
-        geohash_cases = " ".join(f"WHEN sorting_id = '{u['sorting_id']}' THEN '{u['geohash_group_id']}'" for u in batch)
-        address_cases = " ".join(f"WHEN sorting_id = '{u['sorting_id']}' THEN '{u['starting_address']}'" for u in batch)
-        start_lat_cases = " ".join(f"WHEN sorting_id = '{u['sorting_id']}' THEN {u['starting_latitude']}" for u in batch)
-        start_lon_cases = " ".join(f"WHEN sorting_id = '{u['sorting_id']}' THEN {u['starting_longitude']}" for u in batch)
-        planned_cluster_cases = " ".join(f"WHEN sorting_id = '{u['sorting_id']}' THEN {u['planned_inside_cluster_sequence']}" for u in batch)
-        planned_seq_cases = " ".join(f"WHEN sorting_id = '{u['sorting_id']}' THEN {u['planned_sequence_order']}" for u in batch)
-        actual_cluster_cases = " ".join(f"WHEN sorting_id = '{u['sorting_id']}' THEN {u['actual_inside_cluster_sequence']}" for u in batch)
-        actual_seq_cases = " ".join(f"WHEN sorting_id = '{u['sorting_id']}' THEN {u['actual_sequence_order']}" for u in batch)
-        formatted_ids = ", ".join(f"'{u['sorting_id']}'" for u in batch)
-
-        query = f"""
-            UPDATE `{TABLE_REF}`
-            SET
-                geohash_group_id = CASE {geohash_cases} END,
-                starting_address = CASE {address_cases} END,
-                starting_latitude = CASE {start_lat_cases} END,
-                starting_longitude = CASE {start_lon_cases} END,
-                planned_inside_cluster_sequence = CASE {planned_cluster_cases} END,
-                planned_sequence_order = CASE {planned_seq_cases} END,
-                actual_inside_cluster_sequence = CASE {actual_cluster_cases} END,
-                actual_sequence_order = CASE {actual_seq_cases} END,
-                updated_at = TIMESTAMP('{now}')
-            WHERE sorting_id IN ({formatted_ids})
-        """
-        bq_client.query(query).result()
-
+    fields = (
+        ("sorting_id", "STRING"), ("expected_updated_at", "TIMESTAMP"),
+        ("geohash_group_id", "STRING"), ("starting_address", "STRING"),
+        ("starting_latitude", "FLOAT64"), ("starting_longitude", "FLOAT64"),
+        ("planned_inside_cluster_sequence", "INT64"), ("planned_sequence_order", "INT64"),
+        ("actual_inside_cluster_sequence", "INT64"), ("actual_sequence_order", "INT64"),
+    )
+    plans = [
+        bigquery.StructQueryParameter(None, *(
+            bigquery.ScalarQueryParameter(name, kind, update[name]) for name, kind in fields
+        ))
+        for update in updates
+    ]
+    config = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ArrayQueryParameter("plans", "STRUCT", plans)
+    ])
+    # A job already submitted to BigQuery can outlive its HTTP caller.
+    # If any stop has changed, skip the entire batch so it can't leave
+    # duplicate sequence numbers by applying only part of the new order.
+    query = f"""
+        UPDATE `{TABLE_REF}` AS T
+        SET geohash_group_id = P.geohash_group_id,
+            starting_address = P.starting_address,
+            starting_latitude = P.starting_latitude,
+            starting_longitude = P.starting_longitude,
+            planned_inside_cluster_sequence = P.planned_inside_cluster_sequence,
+            planned_sequence_order = P.planned_sequence_order,
+            actual_inside_cluster_sequence = P.actual_inside_cluster_sequence,
+            actual_sequence_order = P.actual_sequence_order,
+            updated_at = CURRENT_TIMESTAMP()
+        FROM (
+            SELECT plan.*
+            FROM UNNEST(@plans) AS plan
+            JOIN `{TABLE_REF}` AS saved ON saved.sorting_id = plan.sorting_id
+            WHERE saved.is_active IS TRUE
+              AND saved.updated_at IS NOT DISTINCT FROM plan.expected_updated_at
+            QUALIFY COUNT(*) OVER () = ARRAY_LENGTH(@plans)
+        ) AS P
+        WHERE T.sorting_id = P.sorting_id
+    """
+    job = get_bq_client().query(query, job_config=config)
+    job.result()
+    if job.num_dml_affected_rows != len(updates):
+        raise RuntimeError("Routing rows changed during optimization. Please retry.")
     logger.info("Wrote route assignments for %d row(s) to BigQuery.", len(updates))

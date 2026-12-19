@@ -208,8 +208,7 @@ def _memo_hit(drs_id, entry_id, entry, reason, address, lookup_address, consignm
                 result["candidates"] = doubt["candidates"]
         else:
             classification = (_pincode_resolution(result, codes.CONFIDENT), codes.SOURCE_MEMO)
-    logger.info("DRS memo hit (%s, source=%s) drs=%s for '%s'",
-                reason, entry.get("source"), drs_id, address[:80])
+    logger.info("DRS memo hit (%s, source=%s)", reason, entry.get("source"))
     # A scan may be cancelled or retaken. Only link spellings and phones on save.
     if not consignment_id:
         return result, None, None, "drs_hit", classification
@@ -295,13 +294,13 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
             )
         )
     except Exception:
-        logger.exception("Geocode cache read failed for '%s'", address[:80])
+        logger.warning("Geocode cache read failed")
         cached = None
         cache_outcome = "cache_error"
         cache_id = None
 
     if cached:
-        logger.info("Geocode cache hit for '%s'", address[:80])
+        logger.info("Geocode cache hit")
         if use_memo and consignment_id:
             # Same place already in this DRS's memo under another spelling
             # (e.g. "Unit 17" vs "Unit -17 AKR, #18/2A")? Join that entry
@@ -368,7 +367,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
                     drs_memo_group=group, match_names=match_names, landmark=landmark,
                 ))
             except Exception:
-                logger.exception("Geocode cache write failed for '%s'", address[:80])
+                logger.warning("Geocode cache write failed")
                 cache_id = None
             doubt = ({"resolution": resolution,
                       "candidates": _clean_candidates(geocode_result.get("candidates"))}
@@ -383,7 +382,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
                     match_names=match_names, landmark=landmark,
                 ))
             except Exception:
-                logger.exception("Geocode cache write failed for '%s'", address[:80])
+                logger.warning("Geocode cache write failed")
                 cache_id = None
 
     if geocode_result and cache_id:
@@ -820,7 +819,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
 
         if geocode_result is None:
             drs_metrics["apiFailures"] += 1
-            logger.warning("Geocoding failed for consignment %s: %s", consignment_id, geocode_error)
+            logger.warning("Geocoding failed for a consignment")
             # failures[].reason keeps today's strings (3PL save-result handling);
             # only the routing row's geocode_error switches to the standard text.
             failures.append({"consignmentId": consignment_id, "reason": geocode_error})

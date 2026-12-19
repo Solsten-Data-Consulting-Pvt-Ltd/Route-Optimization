@@ -53,6 +53,13 @@ class SaveConsignmentsRequest(BaseModel):
 class RunSortingRequest(BaseModel):
     drsno: Optional[str] = Field(default=None)
     drsId: Optional[str] = Field(default=None, max_length=150, pattern=r"^[^/]+$")
+    optimizationRunId: Optional[str] = Field(default=None, min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def _require_sheet_for_run(self):
+        if self.optimizationRunId and not self.drsId:
+            raise ValueError("An optimization run requires drsId")
+        return self
 
 
 class DeliveryPinGroupRequest(BaseModel):

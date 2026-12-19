@@ -398,6 +398,12 @@ Content-Type: application/json
 
 Query param `?drsno=` is also accepted.
 
+The 3PL API sends `drsno`, `drsId` and `optimizationRunId` together.
+Once a sheet has a run ID, only the active run may publish stop order.
+An outdated request receives HTTP 409. Number-only calls are for older
+sheets without a run ID. Roll out this service first, let existing sorts
+finish, then update the 3PL API with the combined service configured.
+
 Success (`200`):
 
 ```json

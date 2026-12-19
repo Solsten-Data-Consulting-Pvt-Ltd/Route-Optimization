@@ -536,8 +536,7 @@ def _same_building_nearby(match_names, landmark, geocode_result, requested_pin, 
         hits.append((doc_id, data))
     if len(hits) != 1:
         if hits:
-            logger.info("Same-building attach skipped: %d entries qualify for '%s'",
-                        len(hits), normalized[:60])
+            logger.info("Same-building attach skipped for %d eligible entries", len(hits))
         return None
     return hits[0]
 
@@ -690,8 +689,7 @@ def get_cached_geocode_with_outcome(
         hit = _name_lookup(match_names, pin_match.group(0) if pin_match else None, landmark, normalized)
         by_name = bool(hit)
         if hit:
-            logger.info("Name cache hit for '%s' -> entry %s (names %s)",
-                        normalized[:60], hit[0], list(match_names or [])[:3])
+            logger.info("Name cache hit")
     if not hit:
         return None, "miss"
 
@@ -945,7 +943,7 @@ def save_to_cache(
             "address_normalized_variants": firestore.ArrayUnion([normalized]),
             "updated_at": firestore.SERVER_TIMESTAMP,
         })
-        logger.info("New spelling '%s' joined same-building entry %s", normalized[:60], building_id)
+        logger.info("New spelling joined a same-building entry")
         invalidate_snapshot()
         return building_id
 
