@@ -19,6 +19,7 @@ def geocode_preview(payload: GeocodePreviewRequest):
             payload.receiverName, payload.receiverAddress,
             drs_id=payload.drsId, consignment_id=payload.consignmentId,
             address_components=payload.addressComponents,
+            receiver_phone=payload.receiverPhone,
         )
     except Exception as e:
         logger.exception("geocode_preview failed")
