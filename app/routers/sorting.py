@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from app.schemas import (
     ApplyDeliveryPinGroupRequest, DeliveryPinGroupRequest, EditDeliveryPinGroupRequest,
     NearbyVerifiedPinsRequest, RelocateDeliveryPinRequest, RunSortingRequest, StackDeliveryPinsRequest,
+    SplitDeliveryPinRequest,
 )
 from app.services.delivery_pin_groups import (
     GroupingUnavailable,
@@ -128,12 +129,19 @@ def relocate_pin_editor(payload: RelocateDeliveryPinRequest):
     return _save_pin_editor(payload, source_pin_id=payload.sourcePinId, selected_pin_ids=payload.selectedPinIds)
 
 
-def _save_pin_editor(payload: EditDeliveryPinGroupRequest, *, source_pin_id=None, selected_pin_ids=None):
+@router.post("/delivery-pin-groups/split")
+def split_pin_editor(payload: SplitDeliveryPinRequest):
+    return _save_pin_editor(payload, source_pin_id=payload.sourcePinId, parcel_ids=payload.parcelIds)
+
+
+def _save_pin_editor(payload: EditDeliveryPinGroupRequest | SplitDeliveryPinRequest, *,
+                     source_pin_id=None, selected_pin_ids=None, parcel_ids=None):
     try:
         edit_delivery_pin_group(
-            payload.drsId, payload.reviewId, pin_id=payload.pinId, verified_id=payload.verifiedCacheId,
+            payload.drsId, payload.reviewId, pin_id=getattr(payload, "pinId", None),
+            verified_id=getattr(payload, "verifiedCacheId", None),
             location=payload.location.model_dump() if payload.location else None, source_pin_id=source_pin_id,
-            selected_pin_ids=selected_pin_ids,
+            selected_pin_ids=selected_pin_ids, parcel_ids=parcel_ids,
         )
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error

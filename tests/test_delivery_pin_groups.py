@@ -33,6 +33,40 @@ def stop(seq, point, address=SHAHI, status="In_Transit", entrance="", actor=None
 
 
 class DeliveryPinGroupTest(unittest.TestCase):
+    def test_split_only_moves_the_selected_parcels_and_marks_route_as_outdated(self):
+        from app.routers.sorting import split_pin_editor
+        from app.schemas import SplitDeliveryPinRequest
+        members = [stop(i, PIN_3) for i in (3, 4, 5)]
+        refs = {s.id: s.id for s in members}
+        grouping._write_group(Mock(), refs, members, PIN_3)
+        members = [grouping._stop(s.routing, {"receiver": {"address": SHAHI}}, set()) for s in members]
+        original = members[0].group
+        client = Mock()
+        tx = client.transaction.return_value
+        review_id = grouping._review(members)["id"]
+        with (
+            patch.object(grouping, "get_fs_client", return_value=client),
+            patch.object(grouping.firestore, "transactional", side_effect=lambda callback: callback),
+            patch.object(grouping, "_sheet", return_value=("sheet", {"routingStatus": "IN_EXECUTION"})),
+            patch.object(grouping, "_load", return_value=(refs, {}, {}, [members])),
+        ):
+            for ids, point in [(["4", "4"], PIN_13), (["3", "4", "5"], PIN_13),
+                               (["6"], PIN_13), (["4"], PIN_3)]:
+                with self.assertRaises(grouping.StaleGrouping):
+                    grouping.edit_delivery_pin_group("DRS1", review_id, source_pin_id="3", parcel_ids=ids,
+                                                     location=dict(zip(("latitude", "longitude"), point)))
+            tx.update.assert_not_called()
+            payload = SplitDeliveryPinRequest(drsId="DRS1", reviewId=review_id, sourcePinId="3",
+                                              parcelIds=["4"], location=dict(zip(("latitude", "longitude"), PIN_13)))
+            self.assertEqual(split_pin_editor(payload), {"status": "ok"})
+        self.assertEqual([call.args[0] for call in tx.update.call_args_list], ["4", "sheet"])
+        self.assertIn("pinEditsSinceOptimize", tx.update.call_args.args[1])
+        self.assertEqual(grouping.routing_group(members[0].routing), original)
+        self.assertEqual(grouping.routing_group(members[2].routing), original)
+        moved = grouping.routing_group(members[1].routing)
+        self.assertNotEqual(moved["id"], original["id"])
+        self.assertEqual(grouping._point(moved), PIN_13)
+
     def test_nearby_pincode_conflict_offers_review_with_majority_suggestion(self):
         conflicting = SHAHI.replace("560102", "560103")
         common = [stop(23, PIN_3), stop(24, PIN_3)]
