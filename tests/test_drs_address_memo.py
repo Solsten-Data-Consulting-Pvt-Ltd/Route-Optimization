@@ -26,7 +26,8 @@ from google.cloud import firestore
 from google.cloud.firestore_v1.transforms import ArrayUnion
 
 from app.db import drs_memo
-from app.schemas import ConfirmedLocation
+from app.routers.geocode import geocode_preview
+from app.schemas import ConfirmedLocation, GeocodePreviewRequest
 from app.services import geocode_codes as codes
 from app.services import save as save_mod
 from app.services.address_match import (
@@ -299,6 +300,45 @@ class GeocodeOrderTests(unittest.TestCase):
         self.assertEqual((r2["latitude"], r2["longitude"]), (r1["latitude"], r1["longitude"]))
         entry = next(iter(self.store.docs["DRS-KODATHI"]["entries"].values()))
         self.assertEqual(entry["consignment_ids"], ["C1", "C2"])
+
+    def test_scan_reuses_saved_corrected_pin_before_cache_or_places(self):
+        drs_memo.remember("D1", info(LIKHITHA_1), PLACES[LIKHITHA_OCR],
+                          drs_memo.SOURCE_EXEC_CORRECTED, consignment_id="C1")
+        before = copy.deepcopy(self.store.docs)
+        request = GeocodePreviewRequest(
+            drsId="D1", receiverAddress=LIKHITHA_OCR, addressComponents=COMP,
+            receiverPhone=LIKHITHA_2["phone"],
+        )
+        with patch.object(save_mod, "get_cached_geocode_with_outcome") as cache, \
+             patch.object(save_mod, "places_search_address") as places:
+            result = geocode_preview(request)
+        self.assertEqual(result["source"], "memo_corrected")
+        self.assertEqual(result["latitude"], PLACES[LIKHITHA_OCR]["latitude"])
+        cache.assert_not_called()
+        places.assert_not_called()
+        save_mod.save_to_cache.assert_not_called()
+        self.assertEqual(self.store.docs, before)
+
+    def test_scan_reuses_same_drs_only_and_does_not_save_unaccepted_pins(self):
+        self._geocode(KUMMARY_1, "C1", drs="D1")
+        save_mod.save_to_cache.reset_mock()
+        before = copy.deepcopy(self.store.docs)
+        with patch.object(save_mod, "get_cached_geocode_with_outcome", return_value=(None, "miss")), \
+             patch.object(save_mod, "places_search_address", side_effect=fake_places) as places:
+            same = save_mod.preview_geocode("X", KUMMARY_OCR, drs_id="D1")
+            places.assert_not_called()
+            other = save_mod.preview_geocode("X", KUMMARY_OCR, drs_id="D2")
+        self.assertEqual((same["source"], other["source"]), ("memo", "places"))
+        places.assert_called_once_with(KUMMARY_OCR)
+        save_mod.save_to_cache.assert_not_called()
+        self.assertEqual(self.store.docs, before)
+
+    def test_verified_cache_preview_does_not_create_memo_entry(self):
+        with patch.object(save_mod, "get_cached_geocode_with_outcome",
+                          return_value=(dict(PLACES[KUMMARY_OCR]), "exact_hit")):
+            result = save_mod.preview_geocode("X", KUMMARY_OCR, drs_id="D1")
+        self.assertEqual(result["source"], "cache_exact")
+        self.assertEqual(self.store.docs, {})
 
     # --- a reused pin keeps the "Several matches" warning of the first parcel -----
     CANDIDATES = [
