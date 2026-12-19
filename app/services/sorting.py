@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pygeohash as pgh
 
+from app.config import MAX_ROWS_PER_UPDATE
 from app.db import feature_flags
 from app.db.routing_runs import record_routing_run
 
@@ -16,8 +17,10 @@ from app.db.bigquery import (
     write_group_assignments,
 )
 from app.db.firestore import (
+    StaleOptimization,
     get_completion_times,
     get_drs_starting_point,
+    require_current_optimization,
     upsert_routing_from_sorting,
 )
 from app.services.tsp import solve_route_order
@@ -236,6 +239,7 @@ def compute_groups_and_sequence(rows, drs_no, start_meta, use_road=False, stats_
 
         updates.append({
             "sorting_id": row.sorting_id,
+            "expected_updated_at": getattr(row, "updated_at", None),
             "geohash_group_id": group_id,
             "starting_address": str(start_addr or "UNKNOWN"),
             "starting_latitude": float(start_lat),
@@ -271,7 +275,7 @@ def _rows_with_delivery_groups(rows, routing, statuses):
     return result
 
 
-def run_sorting_pipeline(drs_no, drs_id=None):
+def run_sorting_pipeline(drs_no, drs_id=None, run_id=None):
     start_meta = get_drs_starting_point(drs_no)
     # Heal a DRS that already has duplicate rows for one consignment (they each
     # claim a stop number). Best-effort: the fetch below ignores duplicates too.
@@ -287,8 +291,16 @@ def run_sorting_pipeline(drs_no, drs_id=None):
             "message": f"No active consignments found in BQ for DRS {drs_no}.",
         }
 
+    # Older callers pass only a DRS number. Use the saved sheet ID to
+    # enforce ownership for them too, without changing their grouping mode.
+    sheet_ids = {row.drsId for row in rows if getattr(row, "drsId", None)}
     if drs_id:
-        routing, statuses = prepare_sorting_groups(drs_id, drs_no)
+        sheet_ids.add(drs_id)
+    if len(sheet_ids) > 1:
+        raise StaleOptimization("Routing rows belong to different sheets.")
+    sheet_id = next(iter(sheet_ids), None)
+    if drs_id:
+        routing, statuses = prepare_sorting_groups(drs_id, drs_no, run_id)
         rows = _rows_with_delivery_groups(rows, routing, statuses)
 
     use_road = _road_distance_enabled()
@@ -298,9 +310,28 @@ def run_sorting_pipeline(drs_no, drs_id=None):
                                           use_road=use_road, stats_out=road_stats,
                                           restart_point=restart_point)
 
+    if run_id:
+        # An inner join can omit a newly scanned parcel. Never copy a partial
+        # order onto an active route while the delivery export catches up.
+        solved = {u["sorting_id"] for u in updates}
+        expected = {r.sorting_id for r in rows if getattr(r, "status", None) not in LOCKED_STATUSES}
+        if solved != expected or {r.consignmentId for r in rows} != set(statuses):
+            return {"optimized_count": 0, "message": "Some stops are missing. Retry optimization."}
+
     if updates:
-        write_group_assignments(updates)
-        upsert_routing_from_sorting(fetch_assigned_rows_for_drs(drs_no))
+        for i in range(0, len(updates), MAX_ROWS_PER_UPDATE):
+            if sheet_id:
+                require_current_optimization(sheet_id, run_id)
+            write_group_assignments(updates[i:i + MAX_ROWS_PER_UPDATE])
+        assigned = fetch_assigned_rows_for_drs(drs_no)
+        if run_id:
+            assigned = [row for row in assigned if row.is_active and row.sorting_id in solved]
+            if {r.sorting_id for r in assigned} != solved:
+                raise StaleOptimization("Routing assignments changed before synchronization.")
+        upsert_routing_from_sorting(
+            assigned, drs_id=sheet_id, run_id=run_id,
+            solved_ids={update["sorting_id"] for update in updates},
+        )
 
     result = {"optimized_count": len(updates),
               "planned_from": road_stats.get("planned_from", "hub")}

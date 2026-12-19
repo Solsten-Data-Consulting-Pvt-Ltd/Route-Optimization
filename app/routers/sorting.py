@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 
+from app.db.firestore import StaleOptimization
 from app.schemas import (
     ApplyDeliveryPinGroupRequest, DeliveryPinGroupRequest, EditDeliveryPinGroupRequest,
     NearbyVerifiedPinsRequest, RelocateDeliveryPinRequest, RunSortingRequest, StackDeliveryPinsRequest,
@@ -45,7 +46,7 @@ def run_sorting(
     logger.info("run_sorting STARTED for DRS %s at %s", drs_no, starting_time.isoformat())
 
     try:
-        result = run_sorting_pipeline(drs_no, drs_id=payload.drsId) if payload.drsId else run_sorting_pipeline(drs_no)
+        result = run_sorting_pipeline(drs_no, drs_id=payload.drsId, run_id=payload.optimizationRunId)
         ending_time = datetime.now(timezone.utc)
         duration_seconds = round(time.perf_counter() - start_perf, 3)
         logger.info("run_sorting COMPLETED for DRS %s | duration=%ss | %s", drs_no, duration_seconds, result)
@@ -57,6 +58,8 @@ def run_sorting(
             "duration_seconds": duration_seconds,
             **result,
         }
+    except StaleOptimization as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         ending_time = datetime.now(timezone.utc)
         duration_seconds = round(time.perf_counter() - start_perf, 3)

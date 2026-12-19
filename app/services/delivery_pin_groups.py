@@ -12,7 +12,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from rapidfuzz import fuzz
 
 from app.db.clients import get_fs_client
-from app.db.firestore import CONSIGNMENTS_COLLECTION, ROUTING_COLLECTION
+from app.db.firestore import CONSIGNMENTS_COLLECTION, ROUTING_COLLECTION, check_optimization
 from app.db.geocache import (
     SAME_BUILDING_RADIUS_METERS, distance_meters, nearby_verified_entries, normalize_address, safe_cache_similarity,
 )
@@ -529,7 +529,7 @@ def _cache_for_clusters(client, clusters, tx):
     return entries
 
 
-def prepare_sorting_groups(drs_id, drs_no):
+def prepare_sorting_groups(drs_id, drs_no, run_id=None):
     """Apply clear matches and return the same route pins to the sorter."""
     client = get_fs_client()
 
@@ -538,6 +538,7 @@ def prepare_sorting_groups(drs_id, drs_no):
         drs_ref, sheet = _sheet(client, drs_id, tx)
         if sheet.get("drsNo") != drs_no or _closed(sheet):
             raise GroupingUnavailable("This DRS cannot be optimized.")
+        check_optimization(sheet, run_id)
         refs, routing, statuses, clusters = _load(client, drs_id, tx)
         # Resolved groups don’t need another global-cache lookup.
         new = [group for group in clusters if not any(s.group for s in group)

@@ -106,13 +106,7 @@ def _search_places(address: str, max_retries: int, page_size=None):
             data = resp.json()
 
         except requests.RequestException as e:
-            logger.error(
-                "Places API HTTP error for '%s' attempt %d/%d: %s",
-                address,
-                attempt,
-                max_retries,
-                e,
-            )
+            logger.error("Places request failed on attempt %d/%d (%s)", attempt, max_retries, type(e).__name__)
 
             if attempt < max_retries:
                 time.sleep(2 ** attempt)
@@ -151,12 +145,7 @@ def _build_result(place, address, address_pincode):
     if address_pincode and pincode_result and address_pincode != pincode_result:
         pincode_match = False
 
-        logger.warning(
-            "Pincode mismatch for %s: Original=%s, Places=%s",
-            address[:50],
-            address_pincode,
-            pincode_result,
-        )
+        logger.warning("Pincode mismatch")
 
     return {
         "latitude": location.get("latitude"),
@@ -482,10 +471,9 @@ def _building_retry(result, building_query, address_pincode, max_retries):
         (result.get("latitude"), result.get("longitude")),
     )
     if place is None:
-        logger.info("Building retry for '%s': no clear match; keeping the area answer", building)
+        logger.info("Building retry found no clear match")
         return None
-    logger.info("Building retry: '%s' resolved to '%s' instead of area '%s'", building,
-                (place.get("displayName") or {}).get("text"), result.get("formatted_address"))
+    logger.info("Building retry resolved a more precise place")
     new = _build_result(place, query, address_pincode)
     if "candidates" in result:
         new["candidates"] = _candidate_summaries(places, address_pincode)
@@ -495,8 +483,7 @@ def _building_retry(result, building_query, address_pincode, max_retries):
 def _coarse_failure(address):
     """Pincode/city-only answer: treated like "address not found" so no pin is
     saved, the stop reads "No match" and blocks SOD until a pin is placed."""
-    logger.info("Coarse (pincode/city-level) result for '%s'; treating as not found",
-                address[:60])
+    logger.info("Coarse result treated as not found")
     return None, COARSE_ADDRESS_REASON, ERR_ADDRESS_NOT_FOUND, ZERO_RESULTS, None
 
 
@@ -529,11 +516,11 @@ def places_search_classified(address: str, use_v2: bool = False,
             try:
                 better = _building_retry(result, building_query, pincode, max_retries)
             except Exception:
-                logger.exception("Building retry failed for '%s'", address[:60])
+                logger.warning("Building retry failed")
                 better = None
             if better is not None:
                 return better, None, None, CONFIDENT, SOURCE_PLACES_RETRY
-        logger.info("No result named like the label for '%s'; keeping Several matches", address[:60])
+        logger.info("No matching place name")
         return result, None, None, resolution, SOURCE_PLACES
     if result is not None:
         # Area/road-only answer and the label names a building: try the
@@ -543,7 +530,7 @@ def places_search_classified(address: str, use_v2: bool = False,
             try:
                 better = _building_retry(result, building_query, pincode, max_retries)
             except Exception:
-                logger.exception("Building retry failed for '%s'", address[:60])
+                logger.warning("Building retry failed")
                 better = None
             if better is not None:
                 return better, None, None, CONFIDENT, SOURCE_PLACES_RETRY
@@ -552,8 +539,7 @@ def places_search_classified(address: str, use_v2: bool = False,
         return result, None, None, resolution, SOURCE_PLACES
 
     if use_v2 and error_code == ERR_ADDRESS_NOT_FOUND and retry_address:
-        logger.info("Places zero results for '%s'; retrying with '%s'",
-                    address[:60], retry_address[:60])
+        logger.info("Retrying after zero results")
         r_result, _r_reason, _r_code, r_resolution = _search_and_classify(
             retry_address, pincode or extract_pincode(retry_address), use_v2, max_retries,
         )
