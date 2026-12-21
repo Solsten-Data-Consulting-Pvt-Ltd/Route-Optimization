@@ -33,6 +33,36 @@ def stop(seq, point, address=SHAHI, status="In_Transit", entrance="", actor=None
 
 
 class DeliveryPinGroupTest(unittest.TestCase):
+    def test_verified_search_prefers_label_area_and_excludes_invalid_or_unverified_entries(self):
+        from app.routers.cache import find_verified_pins
+        from app.schemas import VerifiedPinSearchRequest
+
+        def entry(address, point, verified=True):
+            return (address, dict(verified=verified, address_raw=address, latitude=point[0],
+                                  longitude=point[1], verified_by="private", place_id="private"))
+
+        rows = [entry("Lake Road 560001", PIN_13), entry("Lake Road 560001", PIN_13),
+                entry("North Lake Road 560102", PIN_3), entry("Lake Road 560102", (0, 0)),
+                entry("Lake Road 560102", PIN_23, False), entry("Elsewhere", PIN_23)]
+        with patch("app.db.geocache._verified_entries", return_value=rows):
+            result = find_verified_pins(VerifiedPinSearchRequest(query="ROAD lake", pincode="560102"))
+            self.assertEqual(result["pins"], [
+                {"address": "North Lake Road 560102", "pincode": "560102",
+                 "latitude": PIN_3[0], "longitude": PIN_3[1]},
+                {"address": "Lake Road 560001", "pincode": "560001",
+                 "latitude": PIN_13[0], "longitude": PIN_13[1]},
+            ])
+            self.assertEqual(len(grouping.search_verified_pins("lake 560001")), 1)
+            self.assertEqual(len(grouping.search_verified_pins("560102")), 1)
+            self.assertEqual(grouping.search_verified_pins("..."), [])
+            self.assertEqual(grouping.search_verified_pins("unknown address"), [])
+
+    def test_address_search_limits_broad_results(self):
+        rows = [(str(i), dict(verified=True, address_raw=f"Lake {i}", latitude=12, longitude=70+i))
+                for i in range(10)]
+        with patch("app.db.geocache._verified_entries", return_value=rows):
+            self.assertEqual(len(grouping.search_verified_pins("lake")), 6)
+
     def test_split_only_moves_the_selected_parcels_and_marks_route_as_outdated(self):
         from app.routers.sorting import split_pin_editor
         from app.schemas import SplitDeliveryPinRequest

@@ -375,6 +375,27 @@ def _verified_entries():
     return entries
 
 
+def search_verified_entries(query):
+    """Manual lookup only. Never geocode a miss or change automatic matching."""
+    terms = re.findall(r"\w+", normalize_address(query))
+    requested_pin = PINCODE_RE.search(query)
+    if not requested_pin and sum(map(len, terms)) < 3:
+        return
+    for _, entry in _verified_entries():
+        if entry.get("verified") is not True:
+            continue
+        address = entry.get("address_raw") or entry.get("address_normalized") or ""
+        formatted = entry.get("formatted_address") or ""
+        pin = PINCODE_RE.search(f"{entry.get('pincode') or ''} {formatted} {address}")
+        pincode = pin.group() if pin else None
+        if requested_pin and requested_pin.group() != pincode:
+            continue
+        # Normalized keys omit pincodes and may use a different spelling.
+        text = f"{entry.get('address_normalized') or ''} {address} {formatted}".casefold()
+        if all(term in text for term in terms):
+            yield entry, pincode
+
+
 def nearby_verified_entries(latitude, longitude, radius_meters):
     matches = []
     for cache_id, entry in _verified_entries():
