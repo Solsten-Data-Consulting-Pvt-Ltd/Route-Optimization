@@ -11,9 +11,10 @@ from app.schemas import (
     GeocodeCacheConfirmRequest,
     GeocodeCacheCorrectRequest,
     GeocodeCacheRestoreRequest,
+    VerifiedPinSearchRequest,
 )
 from app.services import cache_verify, review_pins
-from app.services.delivery_pin_groups import match_review_addresses, match_saved_pin_pairs
+from app.services.delivery_pin_groups import match_review_addresses, match_saved_pin_pairs, search_verified_pins
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -34,6 +35,11 @@ def _run(operation):
     except Exception as exc:
         logger.exception("geocode cache operation failed")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
+
+
+@router.post("/verified-pins/search")
+def find_verified_pins(payload: VerifiedPinSearchRequest):
+    return {"pins": search_verified_pins(payload.query.strip(), payload.pincode)}
 
 
 @router.post("/address-review/match")

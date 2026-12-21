@@ -15,6 +15,7 @@ from app.db.clients import get_fs_client
 from app.db.firestore import CONSIGNMENTS_COLLECTION, ROUTING_COLLECTION, check_optimization
 from app.db.geocache import (
     SAME_BUILDING_RADIUS_METERS, distance_meters, nearby_verified_entries, normalize_address, safe_cache_similarity,
+    search_verified_entries,
 )
 from app.services.address_match import (
     ATTACHED_BUILDING_NUMBER, BUILDING_NUMBER, ENTRANCE, UNIT_NUMBER,
@@ -596,6 +597,23 @@ def _cache_pin(cache_id, entry):
     if pincode and address and not extract_pincode(address):
         address = f"{address}, {pincode}"
     return {"id": cache_id, "address": address, "latitude": entry["latitude"], "longitude": entry["longitude"]}
+
+
+def search_verified_pins(query, preferred_pincode=None):
+    """Show distinct destinations, preferring the label's area without hiding alternatives."""
+    matches = {}
+    for entry, pincode in search_verified_entries(query):
+        point = _point(entry)
+        address = entry.get("address_raw") or entry.get("formatted_address") or entry.get("address_normalized")
+        if not point or not address:
+            continue
+        rank = (bool(preferred_pincode and pincode != preferred_pincode),
+                not address.casefold().startswith(query.casefold()), len(address), address)
+        key = _point_key(point)
+        if key not in matches or rank < matches[key][0]:
+            matches[key] = (rank, {"address": address, "pincode": pincode,
+                                   "latitude": point[0], "longitude": point[1]})
+    return [pin for _, pin in sorted(matches.values(), key=lambda match: match[0])[:6]]
 
 
 def read_nearby_verified_pins(latitude, longitude, radius_meters):

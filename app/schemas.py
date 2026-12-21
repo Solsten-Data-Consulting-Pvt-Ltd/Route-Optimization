@@ -81,6 +81,11 @@ class NearbyVerifiedPinsRequest(DeliveryLocation):
     radiusMeters: Literal[500, 1000] = 500
 
 
+class VerifiedPinSearchRequest(BaseModel):
+    query: str = Field(min_length=3, max_length=160)
+    pincode: str | None = Field(default=None, pattern=r"^\d{6}$")
+
+
 class EditDeliveryPinGroupRequest(DeliveryPinGroupRequest):
     reviewId: str = Field(pattern=r"^[0-9a-f]{24}$")
     pinId: str | None = Field(default=None, min_length=1, max_length=150)
