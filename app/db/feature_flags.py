@@ -19,7 +19,7 @@ FLAG_GEOCODE_RESOLUTION_V2 = "geocodeResolutionV2"
 FLAG_CACHE_NAME_MATCH = "cacheNameMatch"
 FLAG_ROAD_DISTANCE_ROUTING = "roadDistanceRouting"
 # Where road distances come from once roadDistanceRouting is on: a document
-# {"value": "google" | "shadow" | "osrm"}. Anything else / missing = google.
+# {"value": "google" | "shadow" | "osrm"}. Anything else / missing = osrm.
 FLAG_ROAD_DISTANCE_PROVIDER = "roadDistanceProvider"
 ROAD_DISTANCE_PROVIDERS = ("google", "shadow", "osrm")
 
@@ -69,15 +69,13 @@ def road_distance_routing() -> bool:
 
 
 def road_distance_provider() -> str:
-    """"google" (default), "shadow" (Google routes, OSRM only compared) or
-    "osrm". A missing doc, an unknown value or any read error is "google", so a
-    Firestore problem can never switch the provider."""
+    """Only explicit google or shadow settings authorize paid requests."""
     try:
         value = (_load_snapshot().get(FLAG_ROAD_DISTANCE_PROVIDER) or {}).get("value")
     except Exception:
         logger.exception("Feature flag check failed for %s", FLAG_ROAD_DISTANCE_PROVIDER)
-        return "google"
-    return value if value in ROAD_DISTANCE_PROVIDERS else "google"
+        return "osrm"
+    return value if value in ROAD_DISTANCE_PROVIDERS else "osrm"
 
 
 def reset_cache():

@@ -113,7 +113,7 @@ ROUTING_RUNS_COLLECTION = "routing_runs"
 ROUTING_RUNS_TTL_DAYS = 90
 
 # Self-hosted OSRM road distances (featureFlags/roadDistanceProvider =
-# "google" | "shadow" | "osrm"; default google). Empty OSRM_BASE_URL = OSRM off.
+# "google" | "shadow" | "osrm"; default osrm). Empty OSRM_BASE_URL = OSRM off.
 # The server is a private VM (no public IP), reached over the VPC, e.g.
 # http://10.160.0.2:5000 (osrm-backend, MLD, --max-table-size 150).
 OSRM_BASE_URL = os.environ.get("OSRM_BASE_URL", "").strip().rstrip("/")

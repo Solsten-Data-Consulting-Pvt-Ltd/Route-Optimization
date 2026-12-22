@@ -194,3 +194,17 @@ class GeocodeCacheCorrectRequest(BaseModel):
 
 class GeocodeCacheRestoreRequest(BaseModel):
     previous: Dict[str, Any]
+
+
+class RoadPoint(BaseModel, extra="forbid"):
+    latitude: float = Field(strict=True, ge=-90, le=90, allow_inf_nan=False)
+    longitude: float = Field(strict=True, ge=-180, le=180, allow_inf_nan=False)
+
+
+class RoadTableRequest(BaseModel, extra="forbid"):
+    points: list[RoadPoint] = Field(max_length=300)
+
+
+class RoadLegRequest(BaseModel, extra="forbid"):
+    origin: RoadPoint = Field(alias="from")
+    to: RoadPoint

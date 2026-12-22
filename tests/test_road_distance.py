@@ -101,7 +101,8 @@ class Patched:
         self.cache = cache or MemoryCache()
 
     def __enter__(self):
-        self.ps = [patch.object(road_matrix.requests, "post", side_effect=self.api),
+        self.ps = [patch.object(sorting, "_road_provider", return_value="google"),
+                   patch.object(road_matrix.requests, "post", side_effect=self.api),
                    patch.object(road_matrix, "cache_get", side_effect=self.cache.get),
                    patch.object(road_matrix, "cache_put", side_effect=self.cache.put)]
         for p in self.ps:
@@ -280,7 +281,8 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(m[0][1], int(round(straight(HUB, STOPS["S10"]) * 1.4)))
 
     def test_matrix_builder_crash_never_breaks_sorting(self):
-        with patch("app.services.road_matrix.build_distance_matrix", side_effect=RuntimeError("x")):
+        with patch.object(sorting, "_road_provider", return_value="google"), \
+             patch("app.services.road_matrix.build_distance_matrix", side_effect=RuntimeError("x")):
             seq, stats = route(use_road=True)
         self.assertEqual(seq, route(use_road=False)[0])
         self.assertEqual(stats["distance_source"], "straight_line")
@@ -304,7 +306,7 @@ class TspMatrixTests(unittest.TestCase):
 
 class PipelineFlagTests(unittest.TestCase):
     def run_pipeline(self, flag):
-        with patch.object(sorting, "_road_distance_enabled", return_value=flag), \
+        with patch.object(sorting, "record_routing_run"), patch.object(sorting, "_road_distance_enabled", return_value=flag), \
              patch.object(sorting, "get_drs_starting_point",
                           return_value={"latitude": HUB[0], "longitude": HUB[1]}), \
              patch.object(sorting, "deactivate_duplicate_routing_rows"), \

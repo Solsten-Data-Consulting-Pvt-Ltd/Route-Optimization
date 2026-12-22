@@ -43,24 +43,24 @@ def _road_provider():
     try:
         return feature_flags.road_distance_provider()
     except Exception:
-        logger.exception("roadDistanceProvider flag check failed; using google")
-        return "google"
+        logger.exception("roadDistanceProvider flag check failed; using osrm")
+        return "osrm"
 
 
 def _road_matrix(start_lat, start_lon, stops, stats_out):
     """Road-distance table over [start] + stops, or None to use straight
     lines. Never raises: any failure means straight lines, as before.
 
-    Provider (featureFlags/roadDistanceProvider): "google" (default) as
+    Provider (featureFlags/roadDistanceProvider): "google" explicitly as
     before; "shadow" builds the Google table as before and only logs how far
-    OSRM is from it; "osrm" takes every pair from our OSRM server, with no
+    OSRM is from it; "osrm" (default) takes every pair from our OSRM server, with no
     Google call. If OSRM cannot be used at all the DRS is planned on straight
     lines and an alert goes to the project's Google Chat space."""
     provider = _road_provider()
     try:
         points = [(float(start_lat), float(start_lon))] + [
             (float(r.latitude), float(r.longitude)) for r in stops]
-        if provider == "osrm":
+        if provider not in ("google", "shadow"):
             from app.services import alerts, osrm
 
             try:
