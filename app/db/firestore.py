@@ -25,30 +25,25 @@ def get_consignments_by_id(consignment_ids):
     fs_client = get_fs_client()
     collection = fs_client.collection(CONSIGNMENTS_COLLECTION)
 
+    # get_all returns snapshots in no particular order, so match them by id.
     doc_refs = [collection.document(cid) for cid in consignment_ids]
-    fetched_docs = list(fs_client.get_all(doc_refs))
+    by_id = {doc.id: doc for doc in fs_client.get_all(doc_refs) if doc.exists}
 
     docs = []
     not_found_ids = []
 
-    for cid, doc in zip(consignment_ids, fetched_docs):
-        if doc.exists:
-            docs.append(doc)
-        else:
-            not_found_ids.append(cid)
-
-    # Fallback: field-equality query for anything not found by direct doc id.
-    if not_found_ids:
-        still_missing = []
-        for cid in not_found_ids:
+    for cid in consignment_ids:
+        doc = by_id.get(cid)
+        if doc is None:
+            # Fallback: field-equality query when no document has this id.
             query_docs = list(
                 collection.where("consignmentId", "==", cid).limit(1).stream()
             )
-            if query_docs:
-                docs.append(query_docs[0])
-            else:
-                still_missing.append(cid)
-        not_found_ids = still_missing
+            doc = query_docs[0] if query_docs else None
+        if doc is None:
+            not_found_ids.append(cid)
+        else:
+            docs.append(doc)
 
     logger.info(
         "Resolved %d/%d requested consignment(s); %d not found.",
