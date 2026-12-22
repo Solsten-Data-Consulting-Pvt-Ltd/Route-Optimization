@@ -22,6 +22,7 @@ OSRM answers are NOT written to the Google `road_distance_cache`.
 """
 
 import logging
+import math
 import statistics
 import time
 
@@ -37,16 +38,25 @@ class OsrmError(Exception):
     """OSRM is off, unreachable, or answered something unusable."""
 
 
-def _get(path, params=None):
+class OsrmTimeout(OsrmError, TimeoutError):
+    """The routing deadline expired."""
+
+
+def _get(path, params=None, *, deadline=None):
     if not config.OSRM_BASE_URL:
         raise OsrmError("OSRM_BASE_URL is not set")
+    budget = config.OSRM_TIMEOUT_S if deadline is None else min(config.OSRM_TIMEOUT_S, deadline - time.monotonic())
+    if budget <= 0:
+        raise OsrmTimeout
     try:
         resp = requests.get(f"{config.OSRM_BASE_URL}{path}", params=params,
-                            timeout=config.OSRM_TIMEOUT_S)
+                            timeout=budget)
         resp.raise_for_status()
         data = resp.json()
-    except Exception as e:
-        raise OsrmError(f"OSRM request failed: {e}") from e
+    except requests.Timeout:
+        raise OsrmTimeout("OSRM timed out") from None
+    except Exception:
+        raise OsrmError("OSRM request failed") from None
     if not isinstance(data, dict) or data.get("code") != "Ok":
         raise OsrmError(f"OSRM answered {data.get('code') if isinstance(data, dict) else data!r}")
     return data
@@ -56,20 +66,53 @@ def _coords(points):
     return ";".join(f"{lon:.7f},{lat:.7f}" for lat, lon in points)
 
 
-def table(points):
+def _number(value):
+    if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+        raise OsrmError("Invalid road measurement")
+    return value
+
+
+def _snaps(items, count):
+    if not isinstance(items, list) or len(items) != count:
+        raise OsrmError("Wrong waypoint count")
+    return [_number(w["distance"]) if isinstance(w, dict) and w.get("distance") is not None
+            else None for w in items]
+
+
+def leg(points, deadline):
+    data = _get(f"/route/v1/driving/{_coords(points)}", {"overview": "false", "steps": "false"},
+                deadline=deadline)
+    routes = data.get("routes")
+    if not isinstance(routes, list) or not routes or not isinstance(routes[0], dict):
+        raise OsrmError("No route")
+    return {"distanceMeters": _number(routes[0].get("distance")),
+            "durationSeconds": _number(routes[0].get("duration")),
+            "snapMeters": _snaps(data.get("waypoints"), 2)}
+
+
+def table(points, *, deadline=None):
     """(distances, snaps, requests_made): `distances[i][j]` is road metres from
     points[i] to points[j] (None = no route), `snaps[i]` is how far points[i]
     is from the road it was placed on. Large sets are asked in blocks of
     OSRM_TABLE_BLOCK sources x destinations. Raises OsrmError."""
     n = len(points)
-    block = config.OSRM_TABLE_BLOCK
+    # A single square request can use all 150 coordinates. Each off-diagonal
+    # request needs both blocks and therefore fits at most 75 per direction.
+    block = 150 if n <= 150 else min(config.OSRM_TABLE_BLOCK, 75)
     distances = [[None] * n for _ in range(n)]
-    snaps = [None] * n
+    snaps = [0.0] * n
     made = 0
     for s0 in range(0, n, block):
         src = list(range(s0, min(s0 + block, n)))
         for d0 in range(0, n, block):
             dst = list(range(d0, min(d0 + block, n)))
+            if src == dst and len(src) == 1:
+                # OSRM tables require two coordinates. The off-diagonal
+                # blocks already measure this point's snap in both roles.
+                distances[s0][s0] = 0
+                if n == 1:
+                    snaps[s0] = None
+                continue
             if src == dst:
                 idx = src
                 src_pos = list(range(len(idx)))
@@ -79,10 +122,10 @@ def table(points):
                 src_pos = list(range(len(src)))
                 dst_pos = list(range(len(src), len(idx)))
             params = {"annotations": "distance"}
-            if idx != list(range(n)):          # a block, not the whole set
+            if src != dst or len(idx) != n:          # a block, not the whole set
                 params["sources"] = ";".join(map(str, src_pos))
                 params["destinations"] = ";".join(map(str, dst_pos))
-            data = _get(f"/table/v1/driving/{_coords([points[k] for k in idx])}", params)
+            data = _get(f"/table/v1/driving/{_coords([points[k] for k in idx])}", params, deadline=deadline)
             made += 1
             rows = data.get("distances")
             if (not isinstance(rows, list) or len(rows) != len(src)
@@ -90,13 +133,12 @@ def table(points):
                 raise OsrmError("OSRM /table answer has the wrong shape")
             for a, i in enumerate(src):
                 for b, j in enumerate(dst):
-                    distances[i][j] = rows[a][b]
-            for a, w in enumerate(data.get("sources") or []):
-                if a < len(src) and isinstance(w, dict) and w.get("distance") is not None:
-                    snaps[src[a]] = float(w["distance"])
-            for b, w in enumerate(data.get("destinations") or []):
-                if b < len(dst) and isinstance(w, dict) and w.get("distance") is not None:
-                    snaps[dst[b]] = float(w["distance"])
+                    cell = rows[a][b]
+                    distances[i][j] = None if cell is None else _number(cell)
+            for key, indices in (("sources", src), ("destinations", dst)):
+                for i, snap in zip(indices, _snaps(data.get(key), len(indices))):
+                    # Never let a later block mask a poor or unknown snap.
+                    snaps[i] = None if snap is None or snaps[i] is None else max(snaps[i], snap)
     return distances, snaps, made
 
 
@@ -109,7 +151,7 @@ def build_distance_matrix_osrm(points):
     distances, snaps, made = table(points)
     elapsed_ms = int((time.monotonic() - started) * 1000)
 
-    bad_snap = {i for i, s in enumerate(snaps) if s is not None and s > config.OSRM_MAX_SNAP_M}
+    bad_snap = {i for i, s in enumerate(snaps) if s is None or s > config.OSRM_MAX_SNAP_M}
     road = {}
     unroutable = 0
     for i in range(n):

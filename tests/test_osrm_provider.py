@@ -122,16 +122,31 @@ class TableTests(unittest.TestCase):
                 distances, snaps, made = osrm.table(pts)
                 sizes = [len(parse_coords(url.split(config.OSRM_BASE_URL, 1)[1]))
                          for url, _params in env.fake.calls]
-        self.assertEqual(made, 9)                                  # 3 x 3 blocks of 100/100/30
+        self.assertEqual(made, 16)  # four blocks per dimension
         for i, j in [(0, 229), (150, 3), (229, 0), (99, 100), (120, 121)]:
             self.assertAlmostEqual(distances[i][j], road(pts[i], pts[j]), places=3)
         self.assertTrue(all(s is not None for s in snaps))
-        self.assertLessEqual(max(sizes), 200)
+        self.assertLessEqual(max(sizes), 150)
 
     def test_http_error_raises_osrm_error(self):
         with OsrmEnv(FakeOsrm(fail=osrm.requests.ConnectionError("refused"))):
             with self.assertRaises(osrm.OsrmError):
                 osrm.table(points_of())
+
+    def test_one_point_remainder_does_not_send_single_coordinate_table(self):
+        # At 151 and 226 points the last 75-wide block has one point.
+        for n in (151, 226):
+            pts = [(round(12.9 + i / 10000, 7), 77.6) for i in range(n)]
+            with self.subTest(n=n), OsrmEnv(FakeOsrm(snap={pts[-1]: 305})) as env:
+                distances, snaps, made = osrm.table(pts)
+                sizes = [len(parse_coords(url)) for url, _ in env.fake.calls]
+                self.assertGreaterEqual(min(sizes), 2)
+                self.assertLessEqual(max(sizes), 150)
+                self.assertEqual(made, len(sizes))
+                self.assertEqual(distances[-1][-1], 0)
+                self.assertEqual(snaps[-1], 305)
+                for i, j in ((0, -1), (-1, 0)):
+                    self.assertAlmostEqual(distances[i][j], road(pts[i], pts[j]), places=3)
 
     def test_osrm_error_code_raises(self):
         with OsrmEnv(FakeOsrm(bad_code="InvalidQuery")):
@@ -197,18 +212,18 @@ class FlagTests(unittest.TestCase):
         for value in ("google", "shadow", "osrm"):
             self.assertEqual(self._provider({"roadDistanceProvider": {"value": value}}), value)
 
-    def test_default_is_google(self):
-        self.assertEqual(self._provider({}), "google")
-        self.assertEqual(self._provider({"roadDistanceProvider": {}}), "google")
-        self.assertEqual(self._provider({"roadDistanceProvider": {"value": "OSRM "}}), "google")
-        self.assertEqual(self._provider({"roadDistanceProvider": {"value": 5}}), "google")
+    def test_default_is_osrm(self):
+        self.assertEqual(self._provider({}), "osrm")
+        self.assertEqual(self._provider({"roadDistanceProvider": {}}), "osrm")
+        self.assertEqual(self._provider({"roadDistanceProvider": {"value": "OSRM "}}), "osrm")
+        self.assertEqual(self._provider({"roadDistanceProvider": {"value": 5}}), "osrm")
 
-    def test_read_error_is_google(self):
+    def test_read_error_is_osrm(self):
         client = MagicMock()
         client.collection.side_effect = RuntimeError("firestore down")
         with patch.object(feature_flags, "get_fs_client", return_value=client):
             feature_flags.reset_cache()
-            self.assertEqual(feature_flags.road_distance_provider(), "google")
+            self.assertEqual(feature_flags.road_distance_provider(), "osrm")
             feature_flags.reset_cache()
 
 

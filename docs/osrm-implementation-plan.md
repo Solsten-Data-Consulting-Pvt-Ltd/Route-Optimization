@@ -2,6 +2,8 @@
 
 Owner: Akshay with Archana. Based on a read of both repos. No code changed yet.
 
+> This document describes the original rollout. On the Google Maps and OSRM migration branch, an enabled road-distance feature defaults to OSRM. Google and shadow modes require an explicit setting. When OSRM fails, routing falls back to straight lines. The current cutover checklist is in the 3PL repository at `docs/google-osrm-migration-handoff.md`.
+
 ## Goal and scope
 Replace Route-Optimization's paid Google Routes "Compute Route Matrix" calls with our own OSRM server (open-source road routing on OpenStreetMap data), **keeping all routing logic unchanged** — only the source of the stop-to-stop road distances changes. Google stays as automatic fallback, switchable by a Firestore flag with no redeploy. 3PL's Mapbox calls (route line, delivery road distance, far-from-route check) are an optional later phase.
 

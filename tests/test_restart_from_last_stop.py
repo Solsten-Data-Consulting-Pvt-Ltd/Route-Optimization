@@ -90,7 +90,9 @@ class PlansFromLastCompletedStop(unittest.TestCase):
 class PipelineReadsCompletionTimes(unittest.TestCase):
     def _run(self, times=None, times_error=None):
         written = {}
-        with mock.patch.object(sorting, "get_drs_starting_point", return_value=HUB), \
+        with mock.patch.object(sorting, "record_routing_run"), \
+             mock.patch.object(sorting, "_road_distance_enabled", return_value=False), \
+             mock.patch.object(sorting, "get_drs_starting_point", return_value=HUB), \
              mock.patch.object(sorting, "deactivate_duplicate_routing_rows"), \
              mock.patch.object(sorting, "fetch_active_rows_for_drs", return_value=stops()), \
              mock.patch.object(sorting, "fetch_assigned_rows_for_drs", return_value=[]), \
