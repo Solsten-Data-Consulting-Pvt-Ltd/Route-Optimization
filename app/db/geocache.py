@@ -512,6 +512,9 @@ def _word_order_key(normalized: str):
     return tuple(sorted(words)), tuple(sorted(pairs))
 
 
+_AMBIGUOUS = object()
+
+
 def _reordered_lookup(normalized: str):
     """The one verified entry that has these words, in another order, as its own
     or an absorbed spelling.
@@ -522,15 +525,17 @@ def _reordered_lookup(normalized: str):
     owners is ambiguous, as everywhere else: none is picked.
     """
     wanted = _word_order_key(normalized)
-    owners = {}
+    owner = None
     for doc_id, data in _verified_entries():
         spellings = [data.get("address_normalized"), *(data.get("address_normalized_variants") or [])]
         if any(
             s and _word_order_key(s) == wanted and _is_safe_fuzzy_match(normalized, s)
             for s in spellings
         ) and not _conflicts(normalized, data):
-            owners[doc_id] = data
-    return next(iter(owners.items())) if len(owners) == 1 else None
+            if owner is not None and owner[0] != doc_id:
+                return _AMBIGUOUS
+            owner = doc_id, data
+    return owner
 
 
 def _entry_text(data: dict) -> str:
@@ -752,7 +757,13 @@ def get_cached_geocode_with_outcome(
     if not hit:
         # Reported as a fuzzy hit: the same label-pincode evidence is required,
         # and a correction does not move the served entry's pin.
-        hit = _reordered_lookup(normalized) or _fuzzy_lookup(normalized)
+        hit = _reordered_lookup(normalized)
+        if hit is _AMBIGUOUS:
+            # A weaker lookup can see only one owner and permanently attach
+            # the spelling to it. Leave the choice to the next geocoding tier.
+            return None, "miss"
+        if not hit:
+            hit = _fuzzy_lookup(normalized)
         outcome = "fuzzy_hit"
     if not hit and name_match:
         pin_match = PINCODE_RE.search(address or "") or PINCODE_RE.search(key_str or "")

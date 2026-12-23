@@ -59,7 +59,24 @@ class ReorderedWordsTests(unittest.TestCase):
         self._entry("gate", CANONICAL, VARIANT)
         self._entry("other", CANONICAL.replace("HDFC", "Axis"), VARIANT)
 
-        self.assertIsNone(geocache._reordered_lookup(geocache.normalize_address(LABEL)))
+        self.assertEqual(self._lookup(LABEL), (None, "miss"))
+
+    def test_ambiguous_reorder_cannot_be_learned_by_fuzzy_or_name_fallback(self):
+        # The canonical-only fuzzy scan can see just one of the two owners.
+        other = VARIANT.replace("Ambalipura, Bellandur Gate", "Bellandur Gate, Ambalipura")
+        self._entry("gate", VARIANT)
+        self._entry("other", CANONICAL, other)
+        self.col.docs["other"]["latitude"] += 0.008
+        with patch.object(geocache, "_name_lookup") as by_name:
+            for _ in range(2):
+                self.assertEqual(geocache.get_cached_geocode_with_outcome(
+                    LABEL, lookup_address=LABEL, include_cache_id=True,
+                    name_match=True, match_names=["Shahi Exports"],
+                ), (None, "miss"))
+            by_name.assert_not_called()
+        for doc in self.col.docs.values():
+            self.assertNotIn(geocache.normalize_address(LABEL), doc["address_normalized_variants"])
+            self.assertNotIn("hit_count", doc)
 
     def test_a_missing_or_extra_word_is_not_a_reorder(self):
         self._entry("gate", CANONICAL, VARIANT)
