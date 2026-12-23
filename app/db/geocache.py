@@ -486,6 +486,53 @@ def _fuzzy_lookup(normalized: str):
     return owner
 
 
+_ORDINAL_RE = re.compile(r"\d+(st|nd|rd|th)")
+_WORD_SPLIT_RE = re.compile(r"[\s.,;:#()\-]+")
+# A number before one of these names it ("2 cross", "6 main").
+_NUMBERED_WORDS = frozenset({"cross", "main", "floor", "stage", "phase", "block"})
+
+
+def _word_order_key(normalized: str):
+    """The words of a spelling in any order, with each number and single letter
+    kept beside its neighbour, so "2nd cross 6th main" never equals "6th cross
+    2nd main", nor "c block tower a" "a block tower c"."""
+    words = [w for w in (p.strip("/") for p in _WORD_SPLIT_RE.split(normalized)) if w]
+    pairs = []
+    for i, word in enumerate(words):
+        before = words[i - 1] if i else ""
+        after = words[i + 1] if i + 1 < len(words) else ""
+        if _ORDINAL_RE.fullmatch(word):
+            pairs.append((word, after))
+        elif len(word) == 1 and word.isalpha():
+            pairs.append((before, word, after))
+        elif any(c.isdigit() for c in word):
+            pairs.append((before, word))
+            if after in _NUMBERED_WORDS:
+                pairs.append((word, after))
+    return tuple(sorted(words)), tuple(sorted(pairs))
+
+
+def _reordered_lookup(normalized: str):
+    """The one verified entry that has these words, in another order, as its own
+    or an absorbed spelling.
+
+    `_exact_lookup` needs the identical string and `_fuzzy_lookup` scores only
+    `address_normalized`, so a label that reordered a variant missed both and
+    went to Places (DHRD10281, 23 Dec 2026: nine Shahi Exports parcels). Two
+    owners is ambiguous, as everywhere else: none is picked.
+    """
+    wanted = _word_order_key(normalized)
+    owners = {}
+    for doc_id, data in _verified_entries():
+        spellings = [data.get("address_normalized"), *(data.get("address_normalized_variants") or [])]
+        if any(
+            s and _word_order_key(s) == wanted and _is_safe_fuzzy_match(normalized, s)
+            for s in spellings
+        ) and not _conflicts(normalized, data):
+            owners[doc_id] = data
+    return next(iter(owners.items())) if len(owners) == 1 else None
+
+
 def _entry_text(data: dict) -> str:
     """The label text an entry was saved under (raw spelling plus the
     normalized and absorbed variants), for reading the names it carries."""
@@ -703,7 +750,9 @@ def get_cached_geocode_with_outcome(
     outcome = "exact_hit"
     by_name = False
     if not hit:
-        hit = _fuzzy_lookup(normalized)
+        # Reported as a fuzzy hit: the same label-pincode evidence is required,
+        # and a correction does not move the served entry's pin.
+        hit = _reordered_lookup(normalized) or _fuzzy_lookup(normalized)
         outcome = "fuzzy_hit"
     if not hit and name_match:
         pin_match = PINCODE_RE.search(address or "") or PINCODE_RE.search(key_str or "")

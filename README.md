@@ -117,6 +117,15 @@ source stays `places_retry` ("from Google"); no new status or badge.
 Why: SMG9041167 (dev, 19 Nov) - handwritten "Mana Karmel" read as "Manu
 Kurmel"; Places returned "Carmelaram, Hadosiddapura" ~700 m away as CONFIDENT.
 
+#### Cache: same words in another order
+
+After an exact miss, a label with the same words as a verified entry's spelling
+(its own or an absorbed one), in another order, is served from that entry before
+the fuzzy lookup runs, which scores only `address_normalized`. Numbers and
+single letters must stay beside their neighbours ("2nd cross 6th main" is not
+"6th cross 2nd main"), the fuzzy guards apply, and two matching entries mean no
+pick. It reports as a fuzzy hit. Tests: `tests/test_geocache_reordered_words.py`.
+
 #### Name-aware "Several matches" (with `geocodeResolutionV2`)
 
 Only the old MULTI_CANDIDATE case (2+ in-PIN results more than 300 m apart)
