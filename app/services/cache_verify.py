@@ -39,7 +39,6 @@ from app.db.geocache import (
     invalidate_snapshot,
     normalize_address,
     save_to_cache,
-    verify_cache_group,
 )
 from app.services.address_match import (
     conflicting_site,
@@ -359,11 +358,8 @@ def confirm(consignment_id, delivery_location, actor):
     update, summary = confirmation_update(entry, routing, consignment, delivery_location, actor)
     get_fs_client().collection("geocode_cache").document(cache_id).update(update)
     set_routing_cache_metadata({consignment_id: {"cache_id": cache_id, "person_corrected": False}})
-    # Existing memo siblings identify the same physical place, so retain the
-    # pre-Phase-3 group behavior once repeat delivery evidence is sufficient.
-    group = entry.get("drs_memo_group")
-    if update.get("verified") and group:
-        verify_cache_group(group, actor)
+    # A memo can span different cache owners and coordinates. This delivery
+    # supports only its resolved owner (including that owner's spellings).
     invalidate_snapshot()
     return {"id": cache_id, "previous": previous, **summary}
 

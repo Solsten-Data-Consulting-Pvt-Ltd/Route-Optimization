@@ -116,9 +116,8 @@ def remember(drs_id, info: dict, result: dict, source: str, *,
     executive correction) - in that case only variants/ids are appended.
 
     `doubt` ({"resolution": "MULTI_CANDIDATE", "candidates": [...]}) records that
-    Places found several possible locations for this place. A later parcel that
-    reuses this API pin inherits the same warning (see save._memo_hit); an
-    executive-confirmed pin writes no doubt, which clears it.
+    a pin needs review. Accepting an unchanged preview retains its warning.
+    An explicit correction or verified cache hit clears the warning.
 
     `_target_entry_id` (internal, set by `reconcile`) writes into an
     already-matched entry instead of this address's own hash - used to
@@ -193,7 +192,8 @@ def reconcile(drs_id, info: dict, result: dict, source: str, *,
               lookup_address: Optional[str] = None,
               consignment_id: Optional[str] = None,
               cache_id: Optional[str] = None,
-              entries: Optional[dict] = None) -> Tuple[dict, Optional[str]]:
+              entries: Optional[dict] = None,
+              doubt: Optional[dict] = None) -> Tuple[dict, Optional[str], Optional[dict]]:
     """Like `remember`, but runs `find_match` first so a pin that was NOT
     reached via `_geocode` (i.e. an executive-confirmed location, which
     skips `_geocode` entirely) can still merge with a same-place entry that
@@ -204,7 +204,7 @@ def reconcile(drs_id, info: dict, result: dict, source: str, *,
     phone/door-number/fuzzy rules in `drs_match`. Any caller that has not
     already run `find_match` immediately beforehand should use this instead.
 
-    Returns (authoritative_result, entry_id):
+    Returns (authoritative_result, entry_id, reused_entry) so a tied match retains its evidence:
       - if a same-place entry already exists and is at least as trustworthy
         as `source` (a new human correction beats an equal-rank one), that entry's own pin is returned (and `consignment_id`
         is linked to it) - callers should persist THIS result, not their
@@ -215,9 +215,9 @@ def reconcile(drs_id, info: dict, result: dict, source: str, *,
     """
     entry_id = (info or {}).get("entry_id")
     if not drs_id or not entry_id or not result:
-        return result, None
+        return result, None, None
     if not local_pin(result):
-        return result, None
+        return result, None, None
 
     if entries is None:
         entries = load_entries(drs_id)
@@ -239,15 +239,15 @@ def reconcile(drs_id, info: dict, result: dict, source: str, *,
             # instead of drifting off on this consignment's own point.
             link(drs_id, match_id, lookup_address=lookup_address, consignment_id=consignment_id,
                  phones=(info or {}).get("phones"), cache_id=cache_id)
-            return result_from_entry(entry, lookup_address or ""), match_id
+            return result_from_entry(entry, lookup_address or ""), match_id, entry
         # This source outranks the match - upgrade that SAME entry in
         # place (not a new one keyed on this address's own hash).
         remember(drs_id, info, result, source, lookup_address=lookup_address,
                  consignment_id=consignment_id, cache_id=cache_id,
-                 entries=entries, _target_entry_id=match_id)
-        return result, match_id
+                 entries=entries, doubt=doubt, _target_entry_id=match_id)
+        return result, match_id, None
 
     # No existing entry for this place - fall back to hash-keyed remember.
     remember(drs_id, info, result, source, lookup_address=lookup_address,
-             consignment_id=consignment_id, cache_id=cache_id, entries=entries)
-    return result, entry_id
+             consignment_id=consignment_id, cache_id=cache_id, entries=entries, doubt=doubt)
+    return result, entry_id, None

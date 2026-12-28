@@ -111,12 +111,18 @@ class _OwnerFixture(unittest.TestCase):
         self.metadata = patch.object(cache_verify, "set_routing_cache_metadata")
         self.metadata.start()
         self.addCleanup(self.metadata.stop)
-        self.group = patch.object(cache_verify, "verify_cache_group")
-        self.group.start()
-        self.addCleanup(self.group.stop)
 
 
 class CacheVerificationTests(_OwnerFixture):
+    def test_delivery_does_not_verify_other_cache_entries_in_the_memo_group(self):
+        self.entry["drs_memo_group"] = "D1:site"
+        sibling = {"latitude": 12.021, "longitude": 77.0, "verified": False,
+                   "drs_memo_group": "D1:site"}
+        self.client.collection("geocode_cache").document("other").set(sibling)
+        result = cache_verify.confirm("C1", observation("D1"), "driver")
+        self.assertTrue(result["verified"])
+        self.assertFalse(self.client.collection("geocode_cache").document("other").get().to_dict()["verified"])
+
     def test_one_delivery_within_500_m_verifies(self):
         # ~400 m north of the pin.
         result = cache_verify.confirm("C1", observation("ignored", 12.0036, 77.0), "driver-1")
@@ -298,7 +304,6 @@ class BorrowedOwnerTests(unittest.TestCase):
             ("_routing", {"return_value": self.routing}),
             ("_consignment", {"return_value": self.consignment}),
             ("invalidate_snapshot", {}),
-            ("verify_cache_group", {}),
             ("save_to_cache", {"side_effect": save}),
             ("set_routing_cache_metadata", {"side_effect": self.metadata.append}),
             ("get_cache_entry", {"side_effect": lambda cid: (cid, dict(cache[cid])) if cid in cache else None}),

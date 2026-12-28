@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 NEAR_METERS = 50
 FAR_OBS_METERS = 150
+ADDRESS_SUPPORT_METERS = 250
 EXEC_SOURCES = {"exec_accepted", "exec_corrected", "executive_accepted", "executive_corrected"}
 TIMESTAMP_FIELDS = ("created_at", "updated_at", "verified_at", "expire_at", "last_hit_at",
                     "unverified_at", "last_confirmed_at")
@@ -31,6 +32,12 @@ def _num(v):
 
 def _gap(a, b):
     return distance_meters(a.get("latitude"), a.get("longitude"), b.get("latitude"), b.get("longitude"))
+
+
+def _usable_point(point):
+    lat, lng = point.get("latitude"), point.get("longitude")
+    return (_num(lat) and _num(lng) and abs(lat) <= 90 and abs(lng) <= 180
+            and (lat != 0 or lng != 0))
 
 
 def _pincode(d):
@@ -135,23 +142,32 @@ def audit(entries, now=None):
     r["possible_over_merge"] = {"count": len(over), "list": over[:200]}
 
     # 9. Strength of 'verified': unique-DRS observations and how far they sit from the pin.
-    weak, off = [], []
+    weak, off, unsupported, no_history = [], [], [], []
     gaps_all = []
     for i, d in entries:
         if d.get("verified") is not True:
             continue
         obs = {}
         for o in d.get("observations") or []:
-            if isinstance(o, dict) and o.get("drs_id") and _num(o.get("latitude")):
-                obs.setdefault(o["drs_id"], o)
+            if isinstance(o, dict) and o.get("drs_id") and _usable_point(o) and _usable_point(d):
+                # Evidence belongs to this cache entry only. If a merge brought
+                # in two observations from one DRS, count its nearest visit once.
+                gap = _gap(d, o)
+                obs[o["drs_id"]] = min(gap, obs.get(o["drs_id"], gap))
         if len(obs) < 2 and str(d.get("source")) in ("verified", "api", "drs_memo"):
             weak.append(i)
-        gaps = [g for g in (_gap(d, o) for o in obs.values()) if g is not None]
+        gaps = list(obs.values())
+        if not gaps:
+            no_history.append(i)
+        elif min(gaps) > ADDRESS_SUPPORT_METERS:
+            unsupported.append({"id": i, "nearest_m": round(min(gaps)), "visits": len(gaps)})
         gaps_all.extend(gaps)
         if gaps and statistics.median(gaps) > FAR_OBS_METERS:
             off.append({"id": i, "median_obs_gap_m": round(statistics.median(gaps)), "visits": len(gaps)})
     r["verified_with_fewer_than_2_visits"] = {"count": len(weak), "ids": weak[:100]}
     r["verified_pin_far_from_its_deliveries"] = {"count": len(off), "list": off[:100]}
+    r["verified_without_nearby_visit"] = {"count": len(unsupported), "list": unsupported}
+    r["verified_without_visit_history"] = {"count": len(no_history), "ids": no_history}
     if gaps_all:
         gaps_all.sort()
         r["delivery_gap_to_verified_pin_m"] = {
@@ -172,6 +188,11 @@ def audit(entries, now=None):
 def _reasons(r):
     """flagged id -> list of reasons, from the audit report."""
     why = defaultdict(list)
+    for item in r["verified_without_nearby_visit"]["list"]:
+        why[item["id"]].append(f"No linked visit within {ADDRESS_SUPPORT_METERS} m "
+                               f"({item['visits']} DRS, nearest {item['nearest_m']} m)")
+    for doc_id in r["verified_without_visit_history"]["ids"]:
+        why[doc_id].append("No usable linked delivery GPS for comparison")
     for x in r["verified_pin_far_from_its_deliveries"]["list"]:
         why[x["id"]].append(f"deliveries median {x['median_obs_gap_m']} m from pin")
     for x in r["possible_over_merge"]["list"]:
@@ -236,6 +257,8 @@ def summary(r):
         f"possible over-merged entries               {r['possible_over_merge']['count']}",
         f"verified with <2 DRS visits                {r['verified_with_fewer_than_2_visits']['count']}",
         f"verified pin >150 m from its deliveries    {r['verified_pin_far_from_its_deliveries']['count']}",
+        f"verified with visits but none within {ADDRESS_SUPPORT_METERS} m  {r['verified_without_nearby_visit']['count']}",
+        f"verified without comparable GPS            {r['verified_without_visit_history']['count']}",
         f"delivery gap to verified pin               {r.get('delivery_gap_to_verified_pin_m')}",
         f"open suggested pins                        {r['open_suggested_pins']}",
         f"verified road-level (area-only) entries    {r['verified_road_level']['count']}",
@@ -260,6 +283,8 @@ def headline(r):
         "spellings_shared": len(r["spelling_in_several_entries"]),
         "exec_without_metadata": r["exec_source_without_google_metadata"]["count"],
         "verified_road_level": r["verified_road_level"]["count"],
+        "verified_without_nearby_visit": r["verified_without_nearby_visit"]["count"],
+        "verified_without_visit_history": r["verified_without_visit_history"]["count"],
         "near_pairs": r["near_pairs_same_pincode"]["count"],
         "timestamps_as_text": sum(v["count"] for v in r["timestamps_stored_as_strings"].values()),
         "delivery_p90_m": gap.get("p90"),
@@ -270,6 +295,9 @@ def headline(r):
 def alert_reasons(current, previous=None):
     """Why this week's numbers need a person; [] when they don't."""
     reasons = []
+    if current.get("verified_without_nearby_visit"):
+        reasons.append(f"{current['verified_without_nearby_visit']} verified pin(s) have linked "
+                       f"deliveries but none within {ADDRESS_SUPPORT_METERS} m")
     if current["spellings_shared"] > 0:
         reasons.append(f"{current['spellings_shared']} spelling(s) belong to several entries")
     if previous and current["exec_without_metadata"] > (previous.get("exec_without_metadata") or 0):
