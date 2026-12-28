@@ -33,6 +33,106 @@ def stop(seq, point, address=SHAHI, status="In_Transit", entrance="", actor=None
 
 
 class DeliveryPinGroupTest(unittest.TestCase):
+    def test_list_endpoint_uses_current_eligible_rows_and_rechecks_delivery_before_save(self):
+        from app.routers.sorting import list_visits, change_visit
+        from app.schemas import DeliveryPinGroupRequest, ChangeDeliveryVisitRequest
+        from fastapi import HTTPException
+
+        rows = [stop(1, PIN_3), stop(2, PIN_3), stop(3, PIN_13), stop(4, PIN_23)]
+        parcels = {s.id: {"status": "In_Transit", "receiver": {"address": SHAHI}} for s in rows}
+        parcels["4"]["released"] = True
+        db = {name: Mock() for name in ("drs_sheets", "drs_address_memo", grouping.ROUTING_COLLECTION,
+                                        grouping.CONSIGNMENTS_COLLECTION)}
+        sheet = db["drs_sheets"].document.return_value.get.return_value
+        sheet.exists = True
+        sheet.to_dict.return_value = {"executiveId": "me"}
+        db["drs_address_memo"].document.return_value.get.return_value.to_dict.return_value = {
+            "entries": {"shared": {"consignment_ids": ["1", "2"]}}}
+        for name, docs in [(grouping.ROUTING_COLLECTION, {s.id: s.routing for s in rows}),
+                           (grouping.CONSIGNMENTS_COLLECTION, parcels)]:
+            db[name].where.return_value.get.return_value = [
+                Mock(id=cid, to_dict=Mock(return_value=data)) for cid, data in docs.items()]
+        client = Mock(collection=Mock(side_effect=db.__getitem__))
+        with (patch.object(grouping, "get_fs_client", return_value=client),
+              patch.object(grouping.firestore, "transactional", side_effect=lambda fn: fn)):
+            visits = list_visits(DeliveryPinGroupRequest(drsId="DRS1"))["visits"]
+            self.assertEqual([v["ids"] for v in visits], [["1", "2"], ["3"]])
+            self.assertEqual(set(visits[0]), {"key", "ids", "latitude", "longitude"})
+            change = ChangeDeliveryVisitRequest(drsId="DRS1", source=visits[0]["key"],
+                destination=visits[1]["key"], confirmSameEntrance=True, executiveId="me")
+            parcels["2"]["status"] = "Delivered"
+            with self.assertRaises(HTTPException) as caught:
+                change_visit(change)
+            self.assertEqual(caught.exception.status_code, 409)
+            client.transaction.return_value.update.assert_not_called()
+
+    def change(self, rows, sheet=None, **kwargs):
+        from app.schemas import ChangeDeliveryVisitRequest
+        payload = ChangeDeliveryVisitRequest(drsId="DRS1", **kwargs)
+        refs = {s.id: s.id for s in rows}
+        routing = {s.id: s.routing for s in rows}
+        tx = Mock()
+        with (
+            patch.object(grouping, "get_fs_client", return_value=Mock(transaction=lambda: tx)),
+            patch.object(grouping.firestore, "transactional", side_effect=lambda fn: fn),
+            patch.object(grouping, "_sheet", return_value=("sheet", sheet or {})),
+            patch.object(grouping, "_load", return_value=(refs, routing, {}, grouping._visits(rows))),
+        ):
+            grouping.change_delivery_visit(payload)
+        for s in rows:
+            s.group = grouping.routing_group(s.routing)
+            s.point = grouping._point(s.group or s.routing)
+        return [call.args[0] for call in tx.update.call_args_list]
+
+    def test_list_merge_transfer_and_separate(self):
+        left = [stop(i, PIN_3) for i in range(1, 11)]
+        right = [stop(i, PIN_13, "Other tenant, same entrance") for i in range(11, 16)]
+        rows = left + right
+        key = grouping._visit_key
+        self.assertEqual(sorted(map(len, grouping._visits(rows))), [5, 10])
+        change = dict(source=key(right), destination=key(left), confirmSameEntrance=True)
+        self.assertEqual(len(self.change(rows, **change)), 16)
+        self.assertEqual(len(grouping._visits(rows)), 1)
+        self.assertTrue(all(s.point == PIN_3 for s in rows))
+        with self.assertRaises(grouping.StaleGrouping):
+            self.change(rows, **change)
+        self.change(rows, source=key(rows), parcelId="15", confirmSameEntrance=False)
+        self.assertEqual(rows[-1].point, PIN_13)
+        self.assertEqual(sorted(map(len, grouping._visits(rows))), [1, 14])
+        self.change(rows, source=key(rows[:-1]), destination=key(rows[-1:]), parcelId="1", confirmSameEntrance=True)
+        self.assertEqual(sorted(map(len, grouping._visits(rows))), [2, 13])
+        self.assertEqual(rows[0].point, PIN_13)
+        self.assertEqual(rows[1].point, PIN_3)
+
+    def test_list_separate_at_identical_coordinates_survives_sorting_and_editor(self):
+        rows = [stop(i, PIN_3) for i in range(3)]
+        self.change(rows, source=grouping._visit_key(rows), parcelId="1", confirmSameEntrance=False)
+        self.assertEqual(sorted(map(len, grouping._visits(rows))), [1, 2])
+        self.assertEqual(sorted(map(len, grouping._clusters(rows, editing=True))), [1, 2])
+        self.assertEqual(list(map(len, grouping._clusters(rows))), [2])
+
+    def test_list_includes_new_scan_at_a_saved_stop_but_never_bridges_two_decisions(self):
+        rows = [stop(i, PIN_3) for i in range(5)]
+        for i in range(2):
+            grouping._write_group(Mock(), {s.id: s.id for s in rows}, rows[i*2:i*2+2], PIN_3)
+            for s in rows[i*2:i*2+2]:
+                s.group = grouping.routing_group(s.routing)
+        self.assertEqual(len(grouping._visits(rows[:2] + rows[4:])), 1)
+        self.assertEqual(sorted(map(len, grouping._visits(rows))), [1, 2, 2])
+
+    def test_list_guards_and_address_conflicts(self):
+        rows = [stop(1, PIN_3), stop(2, PIN_3, SHAHI.replace("18/2A", "32"))]
+        self.assertEqual(len(grouping._visits(rows)), 2)
+        change = dict(source=grouping._visit_key(rows[:1]), destination=grouping._visit_key(rows[1:]))
+        for sheet in [{"status": "completed"}, {"routingStatus": "OPTIMIZING"}, {"locationPrep": {"pending": ["A"]}},
+                      {"operatorId": "me", "executiveId": "other"}, {"executiveId": "me", "date": "2000-01-01"}]:
+            with self.assertRaises(grouping.GroupingUnavailable):
+                self.change(rows, sheet, **change, executiveId="me", confirmSameEntrance=True)
+        with self.assertRaises(grouping.GroupingUnavailable):
+            self.change(rows, **change, confirmSameEntrance=False)
+        with self.assertRaises(grouping.StaleGrouping):
+            self.change(rows, **change, parcelId="2", confirmSameEntrance=True)
+
     def test_verified_search_prefers_label_area_and_excludes_invalid_or_unverified_entries(self):
         from app.routers.cache import find_verified_pins
         from app.schemas import VerifiedPinSearchRequest

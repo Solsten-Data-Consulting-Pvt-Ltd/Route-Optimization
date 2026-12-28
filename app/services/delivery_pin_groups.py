@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from itertools import combinations
 import json
@@ -296,11 +297,17 @@ def match_review_addresses(labels):
     return result
 
 
-def _clusters(stops, editing=False):
+def _clusters(stops, editing=False, *, visits=False):
     """Only accept a candidate if it matches every existing member.
 
     A vague label must never join two conflicting addresses transitively.
     """
+    # An explicit ungroup can restore the exact same coordinates. Do not
+    # recombine that visit in the editor or on the next optimization.
+    separate = [s for s in stops if s.group and s.group.get("separate")]
+    if separate:
+        return ([[s] for s in separate] if editing or visits else []) + _clusters(
+            [s for s in stops if not (s.group and s.group.get("separate"))], editing, visits=visits)
     saved = defaultdict(list)
     for stop in stops:
         if stop.group:
@@ -313,13 +320,16 @@ def _clusters(stops, editing=False):
     for unit in units:
         matches = [(index, [_relationship(stop, other) for stop in unit for other in group])
                    for index, group in enumerate(clusters)]
-        choices = [(min(scores), index) for index, scores in matches if all(scores)]
+        choices = [(min(scores), index) for index, scores in matches if min(scores) >= (2 if visits else 1)]
         strongest = max((score for score, _ in choices), default=0)
         equally_likely = [index for score, index in choices if score == strongest]
         if len(equally_likely) != 1:
             clusters.append(unit)
         else:
             clusters[equally_likely[0]].extend(unit)
+
+    if visits:
+        return clusters
 
     # A parcel may have tied during address clustering. If a unique PIN-code
     # review already offers its exact pin, include it when every address fits.
@@ -464,7 +474,7 @@ def _automatic_pin(stops, cache):
     return None
 
 
-def _write_group(tx, refs, stops, point, *, split_id=None):
+def _write_group(tx, refs, stops, point, *, split_id=None, separate=False):
     old_ids = {s.group["id"] for s in stops if s.group}
     group_id = split_id or (next(iter(old_ids)) if len(old_ids) == 1 else _key(sorted(s.id for s in stops)))
     for stop in stops:
@@ -479,6 +489,8 @@ def _write_group(tx, refs, stops, point, *, split_id=None):
             "baseAddress": raw.get("receiverAddress"),
             "baseOverrideAt": raw.get("overriddenAt"),
         }
+        if separate:
+            group["separate"] = True
         if stop.group != group:
             tx.update(refs[stop.id], {"deliveryPinGroup": group})
         stop.routing["deliveryPinGroup"] = group
@@ -501,7 +513,7 @@ def _closed(sheet):
     return sheet.get("routingStatus") == "COMPLETED" or sheet.get("status") == "completed"
 
 
-def _load(client, drs_id, tx=None, *, editing=False):
+def _load(client, drs_id, tx=None, *, editing=False, list_mode=False):
     refs, routing, consignments, members = {}, {}, {}, defaultdict(set)
     for doc in _where(client.collection(ROUTING_COLLECTION), "drsId", "==", drs_id).get(transaction=tx):
         row = doc.to_dict()
@@ -518,7 +530,74 @@ def _load(client, drs_id, tx=None, *, editing=False):
     stops = [_stop(row, consignments[cid], members[cid])
              for cid, row in routing.items() if cid in consignments]
     statuses = {cid: con.get("status") for cid, con in consignments.items()}
-    return refs, routing, statuses, _clusters([s for s in stops if s], editing=editing)
+    eligible = [s for s in stops if s]
+    return refs, routing, statuses, _visits(eligible) if list_mode else _clusters(eligible, editing=editing)
+
+
+def _visits(stops):
+    # Saved decisions take precedence. Only compare unsaved addresses at
+    # the same pin, and never collapse a review-only match into one visit.
+    candidates = defaultdict(list)
+    for stop in stops:
+        candidates[stop.point].append(stop)
+    return [v for bucket in candidates.values() for v in _clusters(bucket, visits=True)]
+
+
+def _visit_key(stops):
+    return _key(sorted((s.id, s.point, s.address, s.match["match_key"], s.match["pincode"],
+                        s.group and s.group["id"], _point(s.routing), str(s.routing.get("overriddenAt")))
+                       for s in stops))
+
+
+def list_delivery_visits(drs_id):
+    client = get_fs_client()
+    _sheet(client, drs_id, None)
+    _, _, _, visits = _load(client, drs_id, list_mode=True)
+    return [{"key": _visit_key(stops), "ids": [s.id for s in stops],
+             "latitude": stops[0].point[0], "longitude": stops[0].point[1]} for stops in visits]
+
+
+def change_delivery_visit(change):
+    """Move a whole stop or one member, using only current server-owned pins."""
+    client = get_fs_client()
+
+    @firestore.transactional
+    def apply(tx):
+        ref, sheet = _sheet(client, change.drsId, tx)
+        if change.executiveId is not None:
+            today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+            owner = sheet.get("executiveId")
+            if owner is None:
+                owner = sheet.get("operatorId")
+            if owner != change.executiveId or (sheet.get("date") or today) < today:
+                raise GroupingUnavailable("This DRS is read only.")
+        if (_closed(sheet) or sheet.get("routingStatus") == "OPTIMIZING"
+                or (sheet.get("locationPrep") or {}).get("pending")):
+            raise GroupingUnavailable("This DRS is closed or locations are being prepared or optimized.")
+        refs, routing, _, visits = _load(client, change.drsId, tx, list_mode=True)
+        current = {_visit_key(v): v for v in visits}
+        source, target = current.get(change.source), current.get(change.destination)
+        if not source or (change.destination and (not target or target is source)):
+            raise StaleGrouping("These stops changed. Review the updated list.")
+        moving = [s for s in source if s.id == change.parcelId] if change.parcelId else source
+        if not moving or (change.parcelId and len(source) < 2):
+            raise StaleGrouping("Select a current member of this stop.")
+        # Never reuse a group id that still belongs to a parcel left behind.
+        if target:
+            if change.confirmSameEntrance is not True:
+                raise GroupingUnavailable("Confirm that all parcels share one entrance.")
+            members = target + moving
+            visit_id = _key(["visit", change.source, change.destination, change.parcelId])
+            _write_group(tx, refs, members, target[0].point, split_id=visit_id)
+        elif change.parcelId:
+            stop = moving[0]
+            _write_group(tx, refs, moving, _point(routing[stop.id]),
+                         split_id=_key(["separate", change.source, stop.id]), separate=True)
+        else:
+            raise StaleGrouping("Choose a destination or one parcel to ungroup.")
+        _record_pin_edit(tx, ref)
+
+    apply(client.transaction())
 
 
 def _cache_for_clusters(client, clusters, tx):
