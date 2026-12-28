@@ -446,6 +446,14 @@ def _automatic_pin(stops, cache):
     if len(prior) > 1:
         return None
 
+    # A deliberate admin move for this run outranks automatic grouping.
+    # Never choose between two different admin decisions or move an
+    # unrelated entrance on a weak match (guarded above).
+    admin_points = {s.point for s in stops if s.routing.get("geocode_source") == "admin"
+                    and s.routing.get("locationOverridden")}
+    if admin_points:
+        return next(iter(admin_points)) if len(admin_points) == 1 else None
+
     verified = _verified_pins(stops, cache)
     if len(verified) == 1:
         return verified[0]

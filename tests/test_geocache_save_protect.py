@@ -56,12 +56,12 @@ class SaveProtectTests(unittest.TestCase):
         self.assertEqual(doc["source"], "verified")
         self.assertEqual(doc["location_type"], "ROOFTOP")
 
-    def test_exec_corrected_save_on_verified_entry_moves_pin_and_keeps_place_id(self):
+    def test_exec_corrected_save_preserves_verified_pin_and_place_id(self):
         doc_id = self._entry(True)
         geocache.save_to_cache(ADDR, ACCEPTED, lookup_address=ADDR, source="exec_corrected")
         doc = self.col.docs[doc_id]
-        self.assertEqual((doc["latitude"], doc["longitude"]), (12.9010, 77.6010))
-        self.assertEqual(doc["source"], "exec_corrected")
+        self.assertEqual((doc["latitude"], doc["longitude"]), (12.9000, 77.6000))
+        self.assertEqual(doc["source"], "verified")
         self.assertEqual(doc["place_id"], "PLACE-SHAHI")
         self.assertEqual(doc["locality"], "Bengaluru")
 

@@ -81,6 +81,7 @@ from app.config import (
     GEOCODE_CACHE_UNVERIFIED_TTL_DAYS,
 )
 from app.db.clients import get_fs_client
+from app.db.firestore import ROUTING_COLLECTION
 from app.services.address_match import (
     ORG_UNIT_WORDS, building_name_conflict, conflicting_site, door_numbers, is_precise, loose_key,
     same_business, site_details,
@@ -326,11 +327,9 @@ def _expiry_fields(existing: Optional[dict] = None) -> dict:
 
 
 # A verified entry's pin is a verdict (deliveries or a person agreed with it).
-# Only a person moving the pin may change these through save_to_cache;
-# everything else (an executive accepting the shown pin, a Places refresh, a
-# place-id reuse) leaves them alone. cache_verify.correct is the other writer.
+# All ordinary saves (including human submissions) preserve verified pins.
+# Only the authenticated correction flow changes a verified point.
 VERIFIED_PIN_FIELDS = ("latitude", "longitude", "source", "partial_match", "location_type")
-PERSON_CORRECTION_SOURCES = frozenset({"exec_corrected"})
 
 
 def _blank(value) -> bool:
@@ -343,15 +342,25 @@ def _update_payload(payload: dict, existing: Optional[dict]) -> dict:
     * Never blank a stored field: a confirmed-location save carries only
       lat/lng/formatted_address, and writing its None/""/[] for place_id,
       locality, area, types ... wiped the entry's Google details (B1).
-    * Never move a verified pin or rewrite its source, unless a person
-      corrected the pin (`exec_corrected`).
+    * Never move a verified pin or rewrite its source, even for a submitted correction.
     `create()` of a new entry keeps the full payload.
     """
     out = {key: value for key, value in payload.items() if not _blank(value)}
-    if (existing or {}).get("verified") is True and payload.get("source") not in PERSON_CORRECTION_SOURCES:
+    if (existing or {}).get("verified") is True:
         for key in VERIFIED_PIN_FIELDS:
             out.pop(key, None)
     return out
+
+
+def _refresh(snapshot, ref, fields):
+    # A concurrent verification must invalidate an unverified read. Metadata
+    # updates that contain no point cannot move a pin and need no precondition.
+    if "latitude" in fields or "longitude" in fields:
+        version = getattr(snapshot, "update_time", None)
+        if version is not None:
+            ref.update(fields, option=firestore.LastUpdateOption(version))
+            return
+    ref.update(fields)
 
 
 def _verified_entries():
@@ -410,6 +419,28 @@ def invalidate_snapshot():
     _snapshot["loaded_at"] = 0.0
 
 
+class VerifiedPinConflict(Exception):
+    """Different verified entrances matched. Do not choose by document order."""
+
+
+def _verified_owner(matches):
+    points = {(data.get("latitude"), data.get("longitude")) for _, data in matches}
+    if len(points) > 1:
+        raise VerifiedPinConflict()
+    return next(iter(matches), None)
+
+
+def _verified_exact(normalized):
+    # A canonical owner and an absorbed spelling may coexist after a merge.
+    owners = {}
+    for field, op in (("address_normalized", "=="), ("address_normalized_variants", "array_contains")):
+        for doc in _collection().where(field, op, normalized).stream():
+            data = doc.to_dict() or {}
+            if data.get("verified") is True and not _conflicts(normalized, data):
+                owners[doc.id] = data
+    return _verified_owner(list(owners.items()))
+
+
 def _exact_lookup(normalized: str):
     docs = list(
         _collection()
@@ -459,7 +490,7 @@ def safe_cache_similarity(left: str, right: str) -> bool:
             and _is_safe_fuzzy_match(left, right))
 
 
-def _fuzzy_lookup(normalized: str):
+def _fuzzy_lookup(normalized: str, *, strict=False):
     entries = _verified_entries()
     if not entries:
         return None
@@ -481,7 +512,10 @@ def _fuzzy_lookup(normalized: str):
         # A weak label can fit two entrances. Never turn their query order
         # into a permanent spelling on one of them.
         if owner is not None:
-            return None
+            if not strict:
+                return None
+            _verified_owner([owner, (doc_id, data)])
+            continue
         owner = doc_id, data
     return owner
 
@@ -515,7 +549,7 @@ def _word_order_key(normalized: str):
 _AMBIGUOUS = object()
 
 
-def _reordered_lookup(normalized: str):
+def _reordered_lookup(normalized: str, *, strict=False):
     """The one verified entry that has these words, in another order, as its own
     or an absorbed spelling.
 
@@ -533,7 +567,10 @@ def _reordered_lookup(normalized: str):
             for s in spellings
         ) and not _conflicts(normalized, data):
             if owner is not None and owner[0] != doc_id:
-                return _AMBIGUOUS
+                if not strict:
+                    return _AMBIGUOUS
+                _verified_owner([owner, (doc_id, data)])
+                continue
             owner = doc_id, data
     return owner
 
@@ -614,7 +651,7 @@ def _same_building_nearby(match_names, landmark, geocode_result, requested_pin, 
     return hits[0]
 
 
-def _name_lookup(match_names, requested_pin=None, landmark=None, normalized=None):
+def _name_lookup(match_names, requested_pin=None, landmark=None, normalized=None, *, strict=False):
     """Building-name match against VERIFIED entries, after exact and fuzzy miss.
 
     For labels whose text is too different from a cached label for the fuzzy
@@ -656,7 +693,7 @@ def _name_lookup(match_names, requested_pin=None, landmark=None, normalized=None
         matches = [(key, entry) for key, entry in matches if not _conflicts(normalized, entry)
                    and not _doors_conflict(normalized, entry.get("address_normalized") or "")]
         if len(matches) != 1:
-            return None
+            return _verified_owner(matches) if strict else None
 
     for _id_a, a in matches:
         for _id_b, b in matches:
@@ -720,6 +757,21 @@ def _result_from_cache(data: dict, address: str, *, outcome=None, normalized=Non
     return result
 
 
+def _linked_verified_owner(normalized, consignment_id, drs_id):
+    """An edited parcel may still own a merged or memo-only spelling."""
+    if not consignment_id or not drs_id:
+        return None
+    snap = get_fs_client().collection(ROUTING_COLLECTION).document(consignment_id).get()
+    row = (snap.to_dict() or {}) if snap.exists else {}
+    if row.get("drsId") != drs_id or normalize_address(row.get("receiverAddress") or "") != normalized:
+        return None
+    owner = row.get("geocode_cache_id")
+    hit = get_cache_entry(owner) or find_merged_keeper(owner)
+    if hit and hit[1].get("verified") and not _conflicts(normalized, hit[1]):
+        return hit
+    return None
+
+
 def get_cached_geocode_with_outcome(
     address: str,
     lookup_address: Optional[str] = None,
@@ -727,6 +779,11 @@ def get_cached_geocode_with_outcome(
     match_names=None,
     landmark: Optional[str] = None,
     name_match: bool = False,
+    *,
+    strict: bool = False,
+    consignment_id=None,
+    drs_id=None,
+    read_only=False,
 ) -> Tuple[Optional[dict], str]:
     """Return a cached result and its outcome: exact_hit, fuzzy_hit, or miss.
 
@@ -749,7 +806,9 @@ def get_cached_geocode_with_outcome(
     if not normalized:
         return None, "miss"
 
-    hit = _exact_lookup(normalized)
+    hit = _verified_exact(normalized) if strict else _exact_lookup(normalized)
+    if strict and not hit:
+        hit = _linked_verified_owner(normalized, consignment_id, drs_id)
     if hit and _conflicts(normalized, hit[1]):
         hit = None
     outcome = "exact_hit"
@@ -757,25 +816,33 @@ def get_cached_geocode_with_outcome(
     if not hit:
         # Reported as a fuzzy hit: the same label-pincode evidence is required,
         # and a correction does not move the served entry's pin.
-        hit = _reordered_lookup(normalized)
+        hit = _reordered_lookup(normalized, strict=strict)
         if hit is _AMBIGUOUS:
             # A weaker lookup can see only one owner and permanently attach
             # the spelling to it. Leave the choice to the next geocoding tier.
             return None, "miss"
         if not hit:
-            hit = _fuzzy_lookup(normalized)
+            hit = _fuzzy_lookup(normalized, strict=strict)
         outcome = "fuzzy_hit"
     if not hit and name_match:
         pin_match = PINCODE_RE.search(address or "") or PINCODE_RE.search(key_str or "")
-        hit = _name_lookup(match_names, pin_match.group(0) if pin_match else None, landmark, normalized)
+        hit = _name_lookup(match_names, pin_match.group(0) if pin_match else None, landmark, normalized, strict=strict)
         by_name = bool(hit)
         if hit:
             logger.info("Name cache hit")
     if not hit:
         return None, "miss"
 
+    if strict and outcome == "fuzzy_hit":
+        # Fuzzy/name candidates come from a per-worker snapshot. Never use
+        # stale coordinates from before an admin correction or revocation.
+        hit = get_cache_entry(hit[0])
+        if not hit or not hit[1].get("verified"):
+            raise VerifiedPinConflict()
     doc_id, data = hit
     result = _result_from_cache(data, address, outcome=outcome, normalized=normalized)
+    if read_only:
+        return (result, outcome, doc_id) if include_cache_id else (result, outcome)
     try:
         _collection().document(doc_id).update({
             "hit_count": firestore.Increment(1),
@@ -918,7 +985,7 @@ def save_to_cache(
                 k: v for k, v in _update_payload(payload, sibling_data).items()
                 if k not in ("address_normalized", "address_raw", "geocode_address_raw")
             }
-            siblings[0].reference.update({
+            _refresh(siblings[0], siblings[0].reference, {
                 **sibling_payload,
                 **group_update,
                 **label_update,
@@ -933,8 +1000,10 @@ def save_to_cache(
     existing = doc_ref.get()
     if existing.exists:
         existing_data = existing.to_dict()
-        doc_ref.update({**_update_payload(payload, existing_data), **group_update, **label_update,
-                        **_expiry_fields(existing_data)})
+        _refresh(existing, doc_ref, {
+            **_update_payload(payload, existing_data), **group_update,
+            **label_update, **_expiry_fields(existing_data),
+        })
         _record_variant(doc_ref, normalized)
         return doc_ref.id
 
@@ -954,7 +1023,7 @@ def save_to_cache(
             k: v for k, v in _update_payload(payload, text_data).items()
             if k not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
-        same_text[0].reference.update(
+        _refresh(same_text[0], same_text[0].reference,
             {**text_payload, **group_update, **label_update,
              **_expiry_fields(text_data)}
         )
@@ -976,7 +1045,7 @@ def save_to_cache(
             k: v for k, v in _update_payload(payload, variant_data).items()
             if k not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
-        variant.reference.update(
+        _refresh(variant, variant.reference,
             {**sibling_payload, **group_update, **label_update,
              **_expiry_fields(variant_data)}
         )
@@ -992,11 +1061,13 @@ def save_to_cache(
     if same_place:
         existing_id, existing_data = same_place
         owner_ref = _collection().document(existing_id)
+        owner_snapshot = owner_ref.get()
+        existing_data = owner_snapshot.to_dict() or {}
         owner_payload = {
             key: value for key, value in _update_payload(payload, existing_data).items()
             if key not in ("address_normalized", "address_raw", "geocode_address_raw")
         }
-        owner_ref.update({
+        _refresh(owner_snapshot, owner_ref, {
             **owner_payload,
             **group_update,
             **label_update,
@@ -1047,9 +1118,12 @@ def save_to_cache(
         })
         return doc_ref.id
     except AlreadyExists:
-        raced_data = doc_ref.get().to_dict()
-        doc_ref.update({**_update_payload(payload, raced_data), **group_update, **label_update,
-                        **_expiry_fields(raced_data)})
+        raced = doc_ref.get()
+        raced_data = raced.to_dict()
+        _refresh(raced, doc_ref, {
+            **_update_payload(payload, raced_data), **group_update,
+            **label_update, **_expiry_fields(raced_data),
+        })
         _record_variant(doc_ref, normalized)
         return doc_ref.id
 

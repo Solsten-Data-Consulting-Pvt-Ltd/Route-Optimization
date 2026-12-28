@@ -225,6 +225,7 @@ class ConfirmedLocationTests(unittest.TestCase):
                               reconcile=lambda *_a, **_k: (pin(), "entry1"))
         self.assertEqual(triple(rows["C1"]), ("success", "KNOWN_GOOD", "memo"))
 
+    @patch.object(save_mod, "is_admin", lambda actor: actor == "ADMIN1")
     def test_corrected_is_known_good_confirmed_or_admin(self):
         _, rows, _ = run_save([_Doc("C1")], use_v2=True,
                               confirmed=self.conf(corrected=True, overriddenBy="EXEC1",

@@ -84,6 +84,9 @@ class PreviewGeocodeTests(unittest.TestCase):
 
 
 class SaveBypassTests(unittest.TestCase):
+    @patch.object(save_mod, "save_to_cache", lambda *a, **kw: None)
+    @patch.object(save_mod.drs_memo, "reconcile", lambda drs, info, result, *a, **kw: (result, None))
+    @patch.object(save_mod, "get_cached_geocode_with_outcome", lambda *a, **kw: (None, "miss"))
     def _run(self, confirmed_locations=None, ids=("C1",)):
         with patch.object(save_mod, "get_consignments_by_id",
                           return_value=([_Doc(c) for c in ids], [])), \
@@ -126,7 +129,7 @@ class SaveBypassTests(unittest.TestCase):
         self.assertIsInstance(row["overriddenAt"], datetime)
         self.assertIsNotNone(row["overriddenAt"].tzinfo)
         self.assertEqual(row["geohash_exact_loc"][:4], save_mod.pgh.encode(13.0, 77.7, precision=8)[:4])
-        # No cache lookup / API call happened, so none is counted.
+        # The protection check is separate from automatic geocoding metrics.
         m = result["cache_metrics"][0]
         self.assertEqual((m["cacheLookups"], m["apiCalls"], m["cacheErrors"]), (0, 0, 0))
         self.assertEqual(m["consignmentsProcessed"], 1)
@@ -304,6 +307,9 @@ class ScopedFetchAndCleanupTests(unittest.TestCase):
             bq_mod.deactivate_stale_routing_rows([])
         get_client.assert_not_called()
 
+    @patch.object(save_mod, "save_to_cache", lambda *a, **kw: None)
+    @patch.object(save_mod.drs_memo, "reconcile", lambda drs, info, result, *a, **kw: (result, None))
+    @patch.object(save_mod, "get_cached_geocode_with_outcome", lambda *a, **kw: (None, "miss"))
     def test_save_pipeline_scopes_readback_and_cleanup_to_the_drs_just_saved(self):
         """End-to-end: even if BigQuery holds rows for this consignmentId on
         several DRSs, the save pipeline must only ever pass the DRS it just

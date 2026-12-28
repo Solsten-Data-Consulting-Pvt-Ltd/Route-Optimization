@@ -1,9 +1,7 @@
 """DRS address memo - reuse a pin for same-place consignments in one DRS.
 
-Why: `geocode_cache` only serves `verified` entries, and executives verify at
-the END of a DRS. So during the day, parcel #3 to the same receiver as parcel
-#1 misses the cache and calls Places again. The memo remembers every pin
-resolved in this DRS so later same-place consignments reuse it.
+Only verified entries are reusable across runs. The DRS memo also remembers
+new and unverified addresses so similar parcels can share a lookup today.
 
 Storage: ONE Firestore document per DRS,
 
@@ -52,10 +50,10 @@ SOURCE_API = "api"
 # Higher wins; a lower-priority source never overwrites a higher one.
 _SOURCE_PRIORITY = {
     SOURCE_API: 0,
-    SOURCE_GLOBAL_CACHE: 1,
     SOURCE_EXEC_ACCEPTED: 2,
     SOURCE_EXEC_ACCEPTED_CACHE: 3,
     SOURCE_EXEC_CORRECTED: 4,
+    SOURCE_GLOBAL_CACHE: 5,
 }
 _REASON_RANK = {"phone": 0, "exact": 1, "contained": 2, "fuzzy": 3}
 
@@ -81,7 +79,7 @@ def load_entries(drs_id) -> dict:
 def find_match(entries: dict, info: dict, sources=None) -> Optional[Tuple[str, dict, str]]:
     """Best (entry_id, entry, reason) for `info`, or None.
 
-    Executive-corrected entries win, then phone > exact > contained > fuzzy.
+    Verified entries win, then executive corrections. Within each tier: phone > exact > contained > fuzzy.
     """
     best = None
     for entry_id, entry in (entries or {}).items():
@@ -234,7 +232,7 @@ def reconcile(drs_id, info: dict, result: dict, source: str, *,
         # correction of the same place, otherwise a second drag is silently
         # discarded and the old pin comes back on the next optimize.
         keep_existing = existing_rank > new_rank or (
-            existing_rank == new_rank and source != SOURCE_EXEC_CORRECTED
+            existing_rank == new_rank and source not in (SOURCE_EXEC_CORRECTED, SOURCE_GLOBAL_CACHE)
         )
         if keep_existing:
             # Existing entry is at least as trustworthy - reuse its pin

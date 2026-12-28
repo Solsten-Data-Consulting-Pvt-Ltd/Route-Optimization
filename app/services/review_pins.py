@@ -250,6 +250,8 @@ def _commit(tx, client, request, targets, reuse=None):
 
 
 def apply(request):
+    if request.correction and not verify.is_admin(request.actor):
+        raise PermissionError("Only an admin may correct a saved address.")
     targets, plan = _plan(request)
     if plan["revision"] != request.revision:
         raise Changed()

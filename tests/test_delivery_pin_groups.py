@@ -131,6 +131,23 @@ class DeliveryPinGroupTest(unittest.TestCase):
         cache["other"] = {**cache["entry"], "latitude": PIN_3[0], "longitude": PIN_3[1]}
         self.assertIsNone(grouping._automatic_pin(stops, cache))
 
+    def test_admin_move_survives_reoptimization_with_stale_verified_address(self):
+        stops = [stop(i, PIN_3, actor="ops") for i in (2, 3)] + [stop(4, PIN_13)]
+        for member in stops[:2]:
+            member.routing["geocode_source"] = "admin"
+        cache = {"stale": {"verified": True, "address_normalized": grouping.normalize_address(SHAHI),
+                           "latitude": PIN_13[0], "longitude": PIN_13[1]}}
+        self.assertEqual(grouping._automatic_pin(stops, cache), PIN_3)
+        tx = Mock()
+        grouping._write_group(tx, {s.id: s.id for s in stops}, stops, PIN_3)
+        for member in stops:
+            self.assertEqual(grouping._point(grouping.routing_group(member.routing)), PIN_3)
+        # Two different deliberate moves must stay separate.
+        stops = [stop(2, PIN_3, actor="ops"), stop(3, PIN_13, actor="ops")]
+        for member in stops:
+            member.routing["geocode_source"] = "admin"
+        self.assertIsNone(grouping._automatic_pin(stops, cache))
+
     def test_majority_stays_manual_and_shared_pin_is_automatic(self):
         stops = [stop(3, PIN_3, actor="A"), stop(4, PIN_3, actor="B"), stop(13, PIN_13)]
         self.assertIsNone(grouping._automatic_pin(stops, {}))

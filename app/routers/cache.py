@@ -23,6 +23,8 @@ router = APIRouter()
 def _run(operation):
     try:
         return operation()
+    except PermissionError as exc:
+        return JSONResponse(status_code=403, content={"message": str(exc)})
     except review_pins.Changed:
         return JSONResponse(status_code=409, content={"message": "Saved pins changed. Refresh the preview."})
     except cache_verify.MissingSavedPin as exc:
