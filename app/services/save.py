@@ -190,27 +190,32 @@ def _safe(fn, *args, **kwargs):
 
 _MEMO_KNOWN_GOOD_SOURCES = {
     drs_memo.SOURCE_EXEC_CORRECTED, drs_memo.SOURCE_EXEC_ACCEPTED_CACHE,
-    drs_memo.SOURCE_EXEC_ACCEPTED, drs_memo.SOURCE_GLOBAL_CACHE,
+    drs_memo.SOURCE_GLOBAL_CACHE,
 }
+
+
+def _memo_doubt(resolution, candidates):
+    if resolution in codes.REVIEW_RESOLUTIONS:
+        return {"resolution": resolution, "candidates": _clean_candidates(candidates)}
+    return None
+
+
+def _memo_resolution(entry, result):
+    """Sharing a point does not verify it. Preview and save use the same evidence."""
+    if entry.get("source") in _MEMO_KNOWN_GOOD_SOURCES:
+        return codes.KNOWN_GOOD
+    doubt = entry.get("doubt") or {}
+    if doubt.get("resolution") in codes.REVIEW_RESOLUTIONS:
+        result["candidates"] = _clean_candidates(doubt.get("candidates"))
+        return doubt["resolution"]
+    return _pincode_resolution(result, codes.CONFIDENT)
 
 
 def _memo_hit(drs_id, entry_id, entry, reason, address, lookup_address, consignment_id,
               corrected_tier=False, match_info=None):
     result = drs_memo.result_from_entry(entry, address)
-    if corrected_tier:
-        classification = (codes.KNOWN_GOOD, codes.SOURCE_MEMO_CORRECTED)
-    elif entry.get("source") in _MEMO_KNOWN_GOOD_SOURCES:
-        classification = (codes.KNOWN_GOOD, codes.SOURCE_MEMO)
-    else:  # api entry: resolution comes from the entry's source, no schema change
-        doubt = entry.get("doubt") or {}
-        if doubt.get("resolution") == codes.MULTI_CANDIDATE:
-            # The first parcel of this place had several possible locations on
-            # Places; a parcel that reuses its pin must carry the same warning.
-            classification = (codes.MULTI_CANDIDATE, codes.SOURCE_MEMO)
-            if doubt.get("candidates"):
-                result["candidates"] = _clean_candidates(doubt["candidates"])
-        else:
-            classification = (_pincode_resolution(result, codes.CONFIDENT), codes.SOURCE_MEMO)
+    classification = (_memo_resolution(entry, result),
+                      codes.SOURCE_MEMO_CORRECTED if corrected_tier else codes.SOURCE_MEMO)
     logger.info("DRS memo hit (%s, source=%s)", reason, entry.get("source"))
     # A scan may be cancelled or retaken. Only link spellings and phones on save.
     if not consignment_id:
@@ -220,8 +225,7 @@ def _memo_hit(drs_id, entry_id, entry, reason, address, lookup_address, consignm
           lookup_address=lookup_address, consignment_id=consignment_id,
           phones=(match_info or {}).get("phones"))
     # A new spelling of this place: give it its own (unverified) geocode_cache
-    # entry in the same group, so verifying the group at end of DRS makes
-    # this spelling servable from the global cache tomorrow.
+    # entry in the same group. It needs its own evidence to become verified.
     # Not for an entry that came straight from the verified cache: that place
     # already has a verified doc, and a second unverified doc for a mere
     # re-spelling of it is just a duplicate.
@@ -283,8 +287,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
 
       1 verified cache         KNOWN_GOOD                     cache_exact / cache_fuzzy
       2 memo, corrected entry  KNOWN_GOOD                      memo_corrected
-      3 memo, any entry        KNOWN_GOOD (exec/cache entry),  memo
-                               CONFIDENT / PINCODE_MISMATCH (api entry)
+      3 memo, other entry      verified cache or original review state
       4 Places (+ v2 retry)    classify_places()               places / places_retry
       failure                  ZERO_RESULTS / SERVICE_ERROR    None
 
@@ -380,9 +383,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
             except Exception:
                 logger.warning("Geocode cache write failed")
                 cache_id = None
-            doubt = ({"resolution": resolution,
-                      "candidates": _clean_candidates(geocode_result.get("candidates"))}
-                     if resolution == codes.MULTI_CANDIDATE else None)
+            doubt = _memo_doubt(resolution, geocode_result.get("candidates"))
             _safe(drs_memo.remember, drs_id, match_info, geocode_result, drs_memo.SOURCE_API,
                   lookup_address=lookup_address, consignment_id=consignment_id,
                   cache_id=cache_id, entries=memo_entries, doubt=doubt)
@@ -751,7 +752,6 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             error_reason = None
             _memo_entry_id = None
             resolution, source = _confirmed_classification(confirmed)
-            accepted_pin = geocode_result
             cache_id = None
             logger.info(
                 "Using executive-confirmed location for consignment %s (corrected=%s)",
@@ -780,13 +780,14 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             if source == codes.SOURCE_ADMIN:
                 memo_source = drs_memo.SOURCE_GLOBAL_CACHE
             if memo_drs_id:
-                geocode_result, _memo_entry_id = _safe(
+                geocode_result, _memo_entry_id, reused_entry = _safe(
                     drs_memo.reconcile, memo_drs_id, match_info, geocode_result,
                     memo_source,
+                    doubt=_memo_doubt(resolution, confirmed.candidates),
                     lookup_address=receiver_address or None,
                     consignment_id=consignment_id,
-                ) or (geocode_result, None)
-                if geocode_result is not accepted_pin:
+                ) or (geocode_result, None, None)
+                if reused_entry is not None:
                     # A verified memo may own a different spelling. Do not
                     # attribute its pin or teach it as an executive move.
                     if confirmed.corrected:
@@ -794,7 +795,10 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                         confirmed = None
                         confirmed_source = "drs_memo"
                         source = codes.SOURCE_MEMO
-                    resolution = codes.KNOWN_GOOD
+                    inherited = _memo_resolution(reused_entry, geocode_result)
+                    # A legacy memo with no warning must not erase a fresh one.
+                    if inherited != codes.CONFIDENT or resolution not in codes.REVIEW_RESOLUTIONS:
+                        resolution = inherited
                     if source in _AUTOMATED_SOURCES:
                         # The saved pin is now the memo's, not the one the
                         # preview showed, so say so.
@@ -865,7 +869,9 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
         # (confirmed, not moved) or from this save's own Places call. Kept
         # only for a doubtful pin; a corrected/verified pin clears the list.
         if confirmed:
-            row_candidates = None if confirmed.corrected else _clean_candidates(confirmed.candidates)
+            row_candidates = None if confirmed.corrected else (
+                geocode_result.get("candidates") or _clean_candidates(confirmed.candidates)
+            )
         else:
             row_candidates = (geocode_result or {}).get("candidates")
         candidates_by_cid[consignment_id] = _review_candidates(use_v2, resolution, row_candidates)

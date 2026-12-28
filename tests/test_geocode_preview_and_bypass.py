@@ -85,7 +85,7 @@ class PreviewGeocodeTests(unittest.TestCase):
 
 class SaveBypassTests(unittest.TestCase):
     @patch.object(save_mod, "save_to_cache", lambda *a, **kw: None)
-    @patch.object(save_mod.drs_memo, "reconcile", lambda drs, info, result, *a, **kw: (result, None))
+    @patch.object(save_mod.drs_memo, "reconcile", lambda drs, info, result, *a, **kw: (result, None, None))
     @patch.object(save_mod, "get_cached_geocode_with_outcome", lambda *a, **kw: (None, "miss"))
     def _run(self, confirmed_locations=None, ids=("C1",)):
         with patch.object(save_mod, "get_consignments_by_id",
@@ -308,7 +308,7 @@ class ScopedFetchAndCleanupTests(unittest.TestCase):
         get_client.assert_not_called()
 
     @patch.object(save_mod, "save_to_cache", lambda *a, **kw: None)
-    @patch.object(save_mod.drs_memo, "reconcile", lambda drs, info, result, *a, **kw: (result, None))
+    @patch.object(save_mod.drs_memo, "reconcile", lambda drs, info, result, *a, **kw: (result, None, None))
     @patch.object(save_mod, "get_cached_geocode_with_outcome", lambda *a, **kw: (None, "miss"))
     def test_save_pipeline_scopes_readback_and_cleanup_to_the_drs_just_saved(self):
         """End-to-end: even if BigQuery holds rows for this consignmentId on

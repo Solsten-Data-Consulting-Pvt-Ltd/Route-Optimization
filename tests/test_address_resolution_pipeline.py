@@ -7,6 +7,7 @@ No Google, BigQuery or Firestore access: every external call is patched.
 import tests  # noqa: F401  env vars + offline feature flags (tests/__init__.py)
 
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 from app.db import drs_memo
@@ -37,19 +38,19 @@ class _Doc:
 
 
 def run_save(docs, *, use_v2, confirmed=None, cache=(None, "miss"),
-             classified=None, legacy=None, reconcile=None):
+             classified=None, legacy=None, reconcile=None, real_memo=False):
     """Run save_consignments_pipeline; returns (result, rows by id, mocks)."""
     classified = classified or (pin(), None, None, "CONFIDENT", "places")
     legacy = legacy or (classified[0], classified[1], classified[2])
-    reconcile = reconcile or (lambda _drs, _i, result, *_a, **_k: (result, None))
+    reconcile = reconcile or (lambda _drs, _i, result, *_a, **_k: (result, None, None))
     with patch.object(save_mod, "_use_v2", return_value=use_v2), \
          patch.object(save_mod, "get_consignments_by_id", return_value=(docs, [])), \
          patch.object(save_mod, "get_cached_geocode_with_outcome", return_value=cache), \
          patch.object(save_mod, "places_search_classified", return_value=classified) as pc, \
          patch.object(save_mod, "places_search_address", return_value=legacy) as pa, \
-         patch.object(save_mod.drs_memo, "load_entries", return_value={}), \
-         patch.object(save_mod.drs_memo, "remember"), \
-         patch.object(save_mod.drs_memo, "reconcile", side_effect=reconcile), \
+         (nullcontext() if real_memo else patch.object(drs_memo, "load_entries", return_value={})), \
+         (nullcontext() if real_memo else patch.object(drs_memo, "remember")), \
+         (nullcontext() if real_memo else patch.object(drs_memo, "reconcile", side_effect=reconcile)), \
          patch.object(save_mod, "save_to_cache"), \
          patch.object(save_mod, "merge_routing_rows") as merge, \
          patch.object(save_mod, "deactivate_stale_routing_rows"), \
@@ -222,7 +223,7 @@ class ConfirmedLocationTests(unittest.TestCase):
     def test_reconcile_swap_relabels_an_automated_source_as_memo(self):
         _, rows, _ = run_save([_Doc("C1")], use_v2=True,
                               confirmed=self.conf(resolution="CONFIDENT", source="places"),
-                              reconcile=lambda *_a, **_k: (pin(), "entry1"))
+                              reconcile=lambda *_a, **_k: (pin(), "entry1", {"source": "global_cache"}))
         self.assertEqual(triple(rows["C1"]), ("success", "KNOWN_GOOD", "memo"))
 
     @patch.object(save_mod, "is_admin", lambda actor: actor == "ADMIN1")
@@ -240,7 +241,7 @@ class ConfirmedLocationTests(unittest.TestCase):
         stronger = pin()
         _, rows, _ = run_save([_Doc("C1")], use_v2=True,
                               confirmed=self.conf(resolution="MULTI_CANDIDATE"),
-                              reconcile=lambda *_a, **_k: (stronger, "entry1"))
+                              reconcile=lambda *_a, **_k: (stronger, "entry1", {"source": "exec_corrected"}))
         self.assertEqual(triple(rows["C1"]), ("success", "KNOWN_GOOD", "preview"))
         self.assertEqual(rows["C1"]["latitude"], 12.88)
 

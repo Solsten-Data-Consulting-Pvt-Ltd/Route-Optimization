@@ -51,6 +51,26 @@ class _Client:
 
 
 class AuditChecksTests(unittest.TestCase):
+    def test_delivery_support_is_address_specific_and_separate_from_missing_history(self):
+        def visit(drs_id, lat):
+            return {"drs_id": drs_id, "latitude": lat, "longitude": 77.6}
+
+        entries = [
+            ("wrong", entry("factory gate", observations=[visit("D1", 12.92), visit("D1", 12.92)])),
+            ("nearby", entry("unrelated address", observations=[visit("D2", 12.901)])),
+            ("blank", entry("no evidence", observations=[visit("D3", 0) | {"longitude": 0}])),
+            ("mixed", entry("second gate", observations=[visit("D4", 12.92), visit("D5", 12.902)])),
+            ("draft", entry("unverified", verified=False, observations=[visit("D6", 12.92)])),
+        ]
+        result = cache_audit.audit(entries)
+        self.assertEqual(result["verified_without_nearby_visit"]["count"], 1)
+        self.assertEqual(result["verified_without_nearby_visit"]["list"][0]["id"], "wrong")
+        self.assertEqual(result["verified_without_nearby_visit"]["list"][0]["visits"], 1)
+        self.assertEqual(result["verified_without_visit_history"]["ids"], ["blank"])
+        rows = cache_audit.review_rows(result, dict(entries))
+        self.assertIn("250 m", next(row["reasons"] for row in rows if row["id"] == "wrong"))
+        self.assertTrue(any("250 m" in reason for reason in cache_audit.alert_reasons(cache_audit.headline(result))))
+
     def test_verified_area_only_entry_is_counted(self):
         r = cache_audit.audit(CLEAN + [("c", entry("valliamma layout bengaluru karnataka india"))])
         self.assertEqual(r["verified_road_level"]["ids"], ["c"])
