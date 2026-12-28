@@ -10,7 +10,7 @@ from app.db.firestore import StaleOptimization
 from app.schemas import (
     ApplyDeliveryPinGroupRequest, DeliveryPinGroupRequest, EditDeliveryPinGroupRequest,
     NearbyVerifiedPinsRequest, RelocateDeliveryPinRequest, RunSortingRequest, StackDeliveryPinsRequest,
-    SplitDeliveryPinRequest,
+    SplitDeliveryPinRequest, ChangeDeliveryVisitRequest,
 )
 from app.services.delivery_pin_groups import (
     GroupingUnavailable,
@@ -21,6 +21,7 @@ from app.services.delivery_pin_groups import (
     preview_split_pins,
     read_nearby_verified_pins,
     stack_delivery_pins,
+    list_delivery_visits, change_delivery_visit,
 )
 from app.services.sorting import run_sorting_pipeline
 
@@ -89,6 +90,25 @@ def review_delivery_pins(payload: DeliveryPinGroupRequest):
 def group_delivery_pins(payload: ApplyDeliveryPinGroupRequest):
     try:
         apply_split_pin(payload.drsId, payload.reviewId, payload.pinId)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (StaleGrouping, GroupingUnavailable) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "ok"}
+
+
+@router.post("/delivery-pin-groups/list")
+def list_visits(payload: DeliveryPinGroupRequest):
+    try:
+        return {"visits": list_delivery_visits(payload.drsId)}
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@router.post("/delivery-pin-groups/change")
+def change_visit(payload: ChangeDeliveryVisitRequest):
+    try:
+        change_delivery_visit(payload)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except (StaleGrouping, GroupingUnavailable) as error:

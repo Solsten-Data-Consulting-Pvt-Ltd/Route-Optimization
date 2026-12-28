@@ -137,6 +137,14 @@ class StackDeliveryPinsRequest(DeliveryPinGroupRequest):
     confirmSameEntrance: StrictBool
 
 
+class ChangeDeliveryVisitRequest(DeliveryPinGroupRequest):
+    source: str = Field(pattern=r"^[0-9a-f]{24}$")
+    destination: str | None = Field(default=None, pattern=r"^[0-9a-f]{24}$")
+    parcelId: str | None = Field(default=None, min_length=1, max_length=150)
+    confirmSameEntrance: StrictBool
+    executiveId: str | None = Field(default=None, min_length=1)
+
+
 class ReviewAddress(BaseModel):
     address: str = Field(min_length=1)
     fullAddress: str
