@@ -68,6 +68,19 @@ def triple(row):
 
 
 class PipelineStatusTests(unittest.TestCase):
+    def test_distant_verified_cache_is_skipped_for_a_fresh_search(self):
+        distant = dict(pin(), latitude=28.7168636, longitude=77.4654693)
+        _, rows, mocks = run_save([_Doc("C1")], use_v2=True, cache=(distant, "exact_hit"))
+        mocks["classified"].assert_called_once()
+        self.assertEqual(rows["C1"]["latitude"], 12.88)
+
+    def test_distant_confirmation_cannot_persist_as_a_valid_stop(self):
+        confirmed = ConfirmedLocation(latitude=28.7168636, longitude=77.4654693,
+                                      corrected=True, overriddenBy="exec")
+        _, rows, _ = run_save([_Doc("C1")], use_v2=True, confirmed={"C1": confirmed})
+        self.assertEqual(triple(rows["C1"]), ("failed", "ZERO_RESULTS", None))
+        self.assertIsNone(rows["C1"]["latitude"])
+
     def test_flag_on_multi_candidate_is_needs_review_but_routed(self):
         _, rows, m = run_save([_Doc("C1")], use_v2=True,
                               classified=(pin(), None, None, "MULTI_CANDIDATE", "places"))

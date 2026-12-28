@@ -36,6 +36,7 @@ from app.config import DRS_MEMO_COLLECTION, DRS_MEMO_TTL_DAYS
 from app.db.clients import get_fs_client
 from app.db.geocache import CACHED_RESULT_FIELDS, _result_from_cache
 from app.services.address_match import drs_match
+from app.services.service_area import local_pin
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +88,7 @@ def find_match(entries: dict, info: dict, sources=None) -> Optional[Tuple[str, d
         source = entry.get("source")
         if sources and source not in sources:
             continue
-        if entry.get("latitude") is None or entry.get("longitude") is None:
+        if not local_pin(entry):
             continue
         reason = drs_match(info, entry.get("match") or {})
         if not reason:
@@ -128,13 +129,13 @@ def remember(drs_id, info: dict, result: dict, source: str, *,
     entry_id = _target_entry_id or (info or {}).get("entry_id")
     if not drs_id or not entry_id or not result:
         return None
-    if result.get("latitude") is None or result.get("longitude") is None:
+    if not local_pin(result):
         return None
 
     if entries is None:
         entries = load_entries(drs_id)
     existing = entries.get(entry_id)
-    if existing and _SOURCE_PRIORITY.get(existing.get("source"), 0) > _SOURCE_PRIORITY.get(source, 0):
+    if local_pin(existing) and _SOURCE_PRIORITY.get(existing.get("source"), 0) > _SOURCE_PRIORITY.get(source, 0):
         link(drs_id, entry_id, lookup_address=lookup_address,
              consignment_id=consignment_id, cache_id=cache_id)
         return entry_id
@@ -217,7 +218,7 @@ def reconcile(drs_id, info: dict, result: dict, source: str, *,
     entry_id = (info or {}).get("entry_id")
     if not drs_id or not entry_id or not result:
         return result, None
-    if result.get("latitude") is None or result.get("longitude") is None:
+    if not local_pin(result):
         return result, None
 
     if entries is None:

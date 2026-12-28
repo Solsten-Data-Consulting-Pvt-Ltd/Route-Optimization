@@ -1,7 +1,6 @@
 """Geocoding via the Google Places API v1 text search.
 
-`places_search_address` is behaviourally identical to the hermes-save Cloud
-Function: one text query per consignment, places[0], no cache.
+`places_search_address` uses the first local result, with no cache.
 `places_search_classified` adds the address-resolution classification (and,
 behind geocodeResolutionV2, up to 5 candidates plus one shortened retry).
 """
@@ -21,6 +20,7 @@ from app.config import (
     SAME_PLACE_SPREAD_M,
 )
 from app.services.address import extract_pincode
+from app.services.service_area import PLACES_RECTANGLE, local_pin
 from app.services.geocode_codes import (
     CONFIDENT,
     MISSING_ADDRESS,
@@ -90,6 +90,7 @@ def _search_places(address: str, max_retries: int, page_size=None):
     payload = {
         "textQuery": address,
         "regionCode": "IN",
+        "locationRestriction": {"rectangle": PLACES_RECTANGLE},
     }
     if page_size:
         payload["pageSize"] = page_size
@@ -118,7 +119,13 @@ def _search_places(address: str, max_retries: int, page_size=None):
                 ERR_SERVICE_UNREACHABLE,
             )
 
-        return data.get("places", []) or [], None, None
+        # Apply the same boundary to all replies, including building retries,
+        # before ranking, fallback selection or recording review candidates.
+        raw = data.get("places") or []
+        if raw and not any(p.get("location") for p in raw):
+            return None, "Place was found but no coordinates were returned.", ERR_ADDRESS_NOT_FOUND
+        places = [p for p in raw if local_pin(p.get("location"))]
+        return places, None, None
 
     return None, "Address lookup failed after multiple attempts.", ERR_SERVICE_UNREACHABLE
 
@@ -349,14 +356,6 @@ def _search_and_classify(query, address_pincode, use_v2, max_retries, match_name
     place, resolution, shown, name_state = classify_places_ex(
         places, address_pincode, use_v2, match_names)
 
-    if not place.get("location"):
-        return (
-            None,
-            "Place was found but no coordinates were returned.",
-            ERR_ADDRESS_NOT_FOUND,
-            ZERO_RESULTS,
-        )
-
     result = _build_result(place, query, address_pincode)
     if use_v2:
         result["candidates"] = _candidate_summaries(shown or places, address_pincode)
@@ -554,8 +553,8 @@ def places_search_classified(address: str, use_v2: bool = False,
 def places_search_address(address: str, max_retries: int = 3):
     """Resolve one address. Returns (result, error_reason, error_code).
 
-    Unchanged contract for existing callers: today's single query and
-    places[0] pick. Use places_search_classified() for the resolution.
+    A single query and the first local result. Use places_search_classified()
+    for the resolution.
     """
     result, error_reason, error_code, _resolution, _source = places_search_classified(
         address, use_v2=False, max_retries=max_retries,

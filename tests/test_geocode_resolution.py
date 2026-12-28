@@ -83,6 +83,24 @@ def _resp(places):
 class PlacesSearchClassifiedTests(unittest.TestCase):
     ADDR = "Asha, 12 Kodathi Main Road, Bengaluru 560035"
 
+    def test_distant_first_match_is_never_picked_or_offered(self):
+        places = [place("far", 28.7168636, 77.4654693, "201206"),
+                  place("local", *BASE, "560002")]
+        for flag in (False, True):
+            with patch.object(geocoding.requests, "post", return_value=_resp(places)) as post:
+                result, _, _, resolution, _ = places_search_classified("Karnataka 560070", use_v2=flag)
+            self.assertEqual((result["place_id"], resolution), ("local", "PINCODE_MISMATCH"))
+            if flag:
+                self.assertEqual([c["place_id"] for c in result["candidates"]], ["local"])
+            self.assertIn("rectangle", post.call_args.kwargs["json"]["locationRestriction"])
+
+    def test_outside_coordinates_even_with_matching_pin_fail_on_both_attempts(self):
+        outside = [place("far", 28.7168636, 77.4654693, "560035")]
+        with patch.object(geocoding.requests, "post", return_value=_resp(outside)) as post:
+            result, _, _, resolution, _ = places_search_classified(
+                self.ADDR, use_v2=True, retry_address="Kodathi")
+        self.assertEqual((result, resolution, post.call_count), (None, "ZERO_RESULTS", 2))
+
     def test_flag_off_sends_todays_payload_and_legacy_contract(self):
         with patch.object(geocoding.requests, "post",
                           return_value=_resp([place("a", *BASE, "560035"),
