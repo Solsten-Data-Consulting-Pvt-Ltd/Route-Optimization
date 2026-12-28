@@ -77,6 +77,7 @@ class _Collection:
 class _Client:
     def __init__(self, docs):
         self._docs = docs
+        docs["users"] = {"admin": {"role": "admin"}}
 
     def collection(self, name):
         return _Collection(self._docs.setdefault(name, {}))

@@ -310,7 +310,7 @@ class GeocodeOrderTests(unittest.TestCase):
         self.assertEqual((calls, repeats), (1, 0))
         self.assertEqual((fresh["latitude"], reused["latitude"]), (12.8801, 12.8801))
 
-    def test_scan_reuses_saved_corrected_pin_before_cache_or_places(self):
+    def test_scan_reuses_saved_correction_on_verified_miss(self):
         drs_memo.remember("D1", info(LIKHITHA_1), PLACES[LIKHITHA_OCR],
                           drs_memo.SOURCE_EXEC_CORRECTED, consignment_id="C1")
         before = copy.deepcopy(self.store.docs)
@@ -318,12 +318,12 @@ class GeocodeOrderTests(unittest.TestCase):
             drsId="D1", receiverAddress=LIKHITHA_OCR, addressComponents=COMP,
             receiverPhone=LIKHITHA_2["phone"],
         )
-        with patch.object(save_mod, "get_cached_geocode_with_outcome") as cache, \
+        with patch.object(save_mod, "get_cached_geocode_with_outcome", return_value=(None, "miss")) as cache, \
              patch.object(save_mod, "places_search_address") as places:
             result = geocode_preview(request)
         self.assertEqual(result["source"], "memo_corrected")
         self.assertEqual(result["latitude"], PLACES[LIKHITHA_OCR]["latitude"])
-        cache.assert_not_called()
+        cache.assert_called_once()
         places.assert_not_called()
         save_mod.save_to_cache.assert_not_called()
         self.assertEqual(self.store.docs, before)
@@ -393,12 +393,14 @@ class GeocodeOrderTests(unittest.TestCase):
         (r, _, _, outcome, _cls), calls = self._geocode(LIKHITHA_2, "C2", cache=(verified, "exact_hit"))
         self.assertEqual((outcome, calls, r["latitude"]), ("exact_hit", 0, 13.0))
 
-    def test_executive_correction_today_beats_verified_cache(self):
+    def test_verified_cache_replaces_earlier_executive_memo(self):
         drs_memo.remember("DRS-KODATHI", info(LIKHITHA_1), {"latitude": 12.9, "longitude": 77.7},
                           drs_memo.SOURCE_EXEC_CORRECTED, consignment_id="C1")
         verified = {"latitude": 13.0, "longitude": 77.6, "types": []}
         (r, _, _, outcome, _cls), _ = self._geocode(LIKHITHA_2, "C2", cache=(verified, "exact_hit"))
-        self.assertEqual((outcome, r["latitude"]), ("drs_hit", 12.9))
+        self.assertEqual((outcome, r["latitude"]), ("exact_hit", 13.0))
+        entry = next(iter(self.store.docs["DRS-KODATHI"]["entries"].values()))
+        self.assertEqual((entry["latitude"], entry["source"]), (13.0, "global_cache"))
 
     def test_api_pin_never_overwrites_executive_correction(self):
         i = info(LIKHITHA_1)
@@ -488,7 +490,7 @@ class PipelineScenarioTests(unittest.TestCase):
         m = result["cache_metrics"][0]
         self.assertEqual((m["drsHits"], m["misses"], m["apiCalls"]), (3, 2, 2))
 
-    def test_confirmed_correction_propagates_to_siblings(self):
+    def test_verified_pin_blocks_correction_for_both_siblings(self):
         store = FakeMemoStore()
         docs = [_Doc("L1", LIKHITHA_1), _Doc("L2", LIKHITHA_2)]
         conf = {"L1": ConfirmedLocation(latitude=12.75, longitude=77.5,
@@ -506,11 +508,16 @@ class PipelineScenarioTests(unittest.TestCase):
              patch.object(save_mod, "write_drs_cache_metrics"):
             save_mod.save_consignments_pipeline(["L1", "L2"], confirmed_locations=conf)
         rows = {r["consignmentId"]: r for r in merge.call_args.args[0]}
-        self.assertEqual(rows["L2"]["latitude"], 12.75)
+        self.assertEqual(rows["L1"]["latitude"], 13.0)
+        self.assertEqual(rows["L2"]["latitude"], 13.0)
+        self.assertFalse(rows["L1"]["locationOverridden"])
+        entries = next(iter(store.docs.values()))["entries"]
+        self.assertEqual([entry["latitude"] for entry in entries.values()], [13.0])
         self.assertEqual(places.call_count, 0)
 
 
-    def test_second_correction_of_same_place_replaces_the_first(self):
+    @patch.object(save_mod, "is_admin", lambda actor: actor == "ADMIN1")
+    def test_second_admin_correction_of_same_place_replaces_the_first(self):
         # Regression: a dragged pin tied with the existing exec_corrected memo
         # entry and the OLD pin was reused, so the new pin never got saved.
         store = FakeMemoStore()
@@ -518,7 +525,7 @@ class PipelineScenarioTests(unittest.TestCase):
         for lat, lng in ((12.75, 77.5), (13.1, 77.8)):
             docs = [_Doc("L1", LIKHITHA_1)]
             conf = {"L1": ConfirmedLocation(latitude=lat, longitude=lng,
-                                            corrected=True, overriddenBy="ADMIN1")}
+                                            corrected=True, overriddenBy="ADMIN1", source="admin")}
             with patch.object(drs_memo, "_doc", side_effect=store.doc), \
                  patch.object(save_mod, "get_consignments_by_id", return_value=(docs, [])), \
                  patch.object(save_mod, "get_cached_geocode_with_outcome",

@@ -93,6 +93,9 @@ class SavedPinMatchingTest(unittest.TestCase):
 
 class VerifiedPinReuseTest(unittest.TestCase):
     def setUp(self):
+        auth = patch.object(review_pins.verify, "is_admin", lambda actor: actor == "admin")
+        auth.start()
+        self.addCleanup(auth.stop)
         self.request = ReviewPinsRequest(
             deliveries=[dict(consignmentId="one", latitude=12.95, longitude=77.6)],
             correction=dict(latitude=12.95, longitude=77.6), checkNearby=True,
@@ -202,6 +205,9 @@ class VerifiedPinReuseTest(unittest.TestCase):
 
 class PinPreviewTest(unittest.TestCase):
     def setUp(self):
+        auth = patch.object(review_pins.verify, "is_admin", lambda actor: actor == "admin")
+        auth.start()
+        self.addCleanup(auth.stop)
         self.request = ReviewPinsRequest(
             deliveries=[dict(consignmentId=str(i), latitude=12.95, longitude=77.6) for i in range(3)],
             correction=dict(latitude=12.95, longitude=77.6),

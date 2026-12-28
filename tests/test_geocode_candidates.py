@@ -72,6 +72,7 @@ class PipelineCandidateTests(unittest.TestCase):
         stored = self._run(use_v2=True, confirmed=confirmed)
         self.assertEqual([c["place_id"] for c in stored["C1"]], ["a", "b"])
 
+    @patch.object(save_mod, "is_admin", lambda actor: actor == "admin-1")
     def test_corrected_pin_clears_the_list(self):
         confirmed = {"C1": ConfirmedLocation(latitude=12.88, longitude=77.73, corrected=True,
                                              overriddenBy="admin-1", source="admin",

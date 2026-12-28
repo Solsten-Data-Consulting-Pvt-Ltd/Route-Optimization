@@ -1,5 +1,6 @@
 """Save pipeline — port of the hermes-save Cloud Function."""
 
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -20,7 +21,8 @@ from app.db.firestore import (
     upsert_consignments_routing,
 )
 from app.db import drs_memo, feature_flags
-from app.db.geocache import get_cached_geocode_with_outcome, save_to_cache
+from app.db.geocache import VerifiedPinConflict, get_cached_geocode_with_outcome, save_to_cache
+from app.services.cache_verify import is_admin
 from app.services import geocode_codes as codes
 from app.services.address import (
     build_geocode_address,
@@ -237,21 +239,41 @@ def _memo_hit(drs_id, entry_id, entry, reason, address, lookup_address, consignm
     return result, None, None, "drs_hit", classification
 
 
+CONFLICT_MESSAGE = "Conflicting verified pins. Admin review required."
+
+
+def _cache_source(outcome):
+    return codes.SOURCE_CACHE_EXACT if outcome == "exact_hit" else codes.SOURCE_CACHE_FUZZY
+
+
+def _remember_verified(drs_id, info, result, address, cid, cache_id):
+    # Replace any stale memo point, including an old executive correction.
+    _safe(drs_memo.reconcile, drs_id, info, result, drs_memo.SOURCE_GLOBAL_CACHE,
+          lookup_address=address, consignment_id=cid, cache_id=cache_id)
+
+
+def _audit_pin(cid, drs_id, confirmed, reason, retained=None):
+    logger.warning("%s", json.dumps({
+        "event": "verified_pin_lock", "reason": reason, "consignmentId": cid,
+        "drsId": drs_id, "actorId": confirmed.overriddenBy,
+        "time": datetime.now(timezone.utc).isoformat(),
+        "requested": [confirmed.latitude, confirmed.longitude],
+        "retained": [retained["latitude"], retained["longitude"]] if retained else None,
+    }))
+
+
 def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
              consignment_id=None, use_v2=False, retry_address=None, building_query=None,
              match_names=None, landmark=None, name_match=False):
     """Resolve a pin. Order:
 
-      1. DRS memo, executive-corrected entries only (a correction made in this
-         DRS today is the newest human decision)
-      2. verified geocode_cache (addresses verified at end of earlier DRSs); with
-         `name_match` (flag cacheNameMatch) also a building-name match
-      3. DRS memo, any entry (same receiver/place geocoded earlier in this DRS)
+      1. verified address (including stored variants)
+      2. DRS memo, executive-corrected entries
+      3. DRS memo, any entry
       4. Places API
 
-    Steps 1 and 3 run only when `drs_id` and `match_info` are given; without
-    them this behaves exactly as before. A cache or memo failure never fails
-    the geocode.
+    Steps 2 and 3 run only when `drs_id` and `match_info` are given; without
+    them the verified cache still takes precedence over Places.
 
     Fix 1 — `lookup_address` (receiver_address without name prefix) is
     forwarded to the cache functions so that the cache key is location-only.
@@ -259,8 +281,8 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
     Returns (result, error_reason, error_code, cache_outcome,
     (resolution, source)) — the 5th value classifies every tier:
 
-      1 memo, corrected entry  KNOWN_GOOD                      memo_corrected
-      2 verified cache         KNOWN_GOOD                     cache_exact / cache_fuzzy
+      1 verified cache         KNOWN_GOOD                     cache_exact / cache_fuzzy
+      2 memo, corrected entry  KNOWN_GOOD                      memo_corrected
       3 memo, any entry        KNOWN_GOOD (exec/cache entry),  memo
                                CONFIDENT / PINCODE_MISMATCH (api entry)
       4 Places (+ v2 retry)    classify_places()               places / places_retry
@@ -278,23 +300,22 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
             logger.exception("DRS memo read failed for drs=%s", drs_id)
             use_memo = False
 
-    # 1. Executive correction made in this DRS.
-    if use_memo:
-        hit = drs_memo.find_match(memo_entries, match_info,
-                                  sources={drs_memo.SOURCE_EXEC_CORRECTED})
-        if hit:
-            return _memo_hit(drs_id, *hit, address, lookup_address, consignment_id,
-                             corrected_tier=True, match_info=match_info)
-
-    # 2. Verified global cache.
+    # Verified data outranks even a previously corrected DRS memo.
     try:
         cached, cache_outcome, cache_id = _unpack_cache_lookup(
             get_cached_geocode_with_outcome(
-                address, lookup_address=lookup_address, include_cache_id=True,
+                address, lookup_address=lookup_address, include_cache_id=True, strict=True,
+                consignment_id=consignment_id, drs_id=drs_id,
                 match_names=match_names, landmark=landmark, name_match=name_match,
             )
         )
+    except VerifiedPinConflict:
+        return None, CONFLICT_MESSAGE, None, "conflict", (codes.MULTI_CANDIDATE, None)
     except Exception:
+        # A transient read failure must not let a stale memo or Places
+        # replace a verified point on a saved parcel. Preview can still warn.
+        if consignment_id:
+            raise
         logger.warning("Geocode cache read failed")
         cached = None
         cache_outcome = "cache_error"
@@ -307,33 +328,18 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
     if cached:
         logger.info("Geocode cache hit")
         if use_memo and consignment_id:
-            # Same place already in this DRS's memo under another spelling
-            # (e.g. "Unit 17" vs "Unit -17 AKR, #18/2A")? Join that entry
-            # instead of opening a second memo group for one place. The
-            # served pin stays the verified cache pin.
-            memo_hit = drs_memo.find_match(memo_entries, match_info)
-            if memo_hit:
-                _safe(drs_memo.link, drs_id, memo_hit[0],
-                      lookup_address=lookup_address, consignment_id=consignment_id,
-                      phones=(match_info or {}).get("phones"), cache_id=cache_id)
-            else:
-                _safe(drs_memo.remember, drs_id, match_info, cached,
-                      drs_memo.SOURCE_GLOBAL_CACHE,
-                      lookup_address=lookup_address, consignment_id=consignment_id,
-                      cache_id=cache_id, entries=memo_entries)
-        source = (codes.SOURCE_CACHE_EXACT if cache_outcome == "exact_hit"
-                  else codes.SOURCE_CACHE_FUZZY)
+            _remember_verified(drs_id, match_info, cached, lookup_address, consignment_id, cache_id)
+        source = _cache_source(cache_outcome)
         if cache_id:
             cached["_cache_id"] = cache_id
-        return cached, None, None, cache_outcome, (
-            codes.KNOWN_GOOD, source,
-        )
+        return cached, None, None, cache_outcome, (codes.KNOWN_GOOD, source)
 
-    # 3. Same place already resolved earlier in this DRS.
+    # Memo ranking is shared by previews, new saves and reconciliation.
     if use_memo:
         hit = drs_memo.find_match(memo_entries, match_info)
         if hit:
             return _memo_hit(drs_id, *hit, address, lookup_address, consignment_id,
+                             corrected_tier=hit[1].get("source") == drs_memo.SOURCE_EXEC_CORRECTED,
                              match_info=match_info)
 
     # 4. Places. Flag off -> exactly today's call and pick.
@@ -536,7 +542,7 @@ def _confirmed_classification(confirmed):
       corrected=False, no usable source sent -> "preview" (older app builds)
       corrected=False, none sent    -> CONFIDENT, "preview" (older app builds)
     """
-    sent_source = (confirmed.source or "").strip()
+    sent_source = confirmed.source or ""
     if sent_source == codes.SOURCE_ADMIN:
         source = codes.SOURCE_ADMIN
     elif confirmed.corrected:
@@ -612,9 +618,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
         can't).
 
     `confirmed_locations` (optional) maps consignmentId -> ConfirmedLocation.
-    For those consignments geocoding is skipped entirely and the executive's
-    point is persisted verbatim; cache metrics are not counted for them, since
-    no cache lookup or API call happens.
+    Submitted points skip Places but must respect verified addresses.
 
     Returns a summary dict including a `failures` list of
     {consignmentId, reason} so the frontend can show exactly which
@@ -686,7 +690,31 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
 
         confirmed = (confirmed_locations or {}).get(consignment_id)
 
-        if confirmed and not local_coordinates(confirmed.latitude, confirmed.longitude):
+        protected = None
+        conflict = False
+        if confirmed and confirmed.source == codes.SOURCE_ADMIN:
+            # Only the authenticated admin handler supplies this provenance.
+            if not confirmed.corrected or not is_admin(confirmed.overriddenBy):
+                confirmed = confirmed.model_copy(update={"source": None})
+        if confirmed and confirmed.source != codes.SOURCE_ADMIN:
+            # Includes accepted previews, retries and each member of bulk saves.
+            # On a failed read let the pipeline retry, never teach either cache.
+            try:
+                protected, outcome, owner = _unpack_cache_lookup(get_cached_geocode_with_outcome(
+                    geocode_address_str, lookup_address=receiver_address or None,
+                    include_cache_id=True, strict=True, read_only=True, name_match=use_name_match,
+                    consignment_id=consignment_id, drs_id=drs_id,
+                    match_names=address_match_names(_components_of(receiver), receiver_address),
+                    landmark=_landmark_of(_components_of(receiver)),
+                ))
+            except VerifiedPinConflict:
+                _audit_pin(consignment_id, drs_id, confirmed, "conflicting_verified_addresses")
+                conflict = True
+            if protected and not local_pin(protected):
+                protected = None
+
+        if (confirmed and not protected and not conflict
+                and not local_coordinates(confirmed.latitude, confirmed.longitude)):
             # Older clients can submit stale previews. Reject before teaching
             # either cache and use the existing manual-pin recovery flow.
             reason = "Pin outside the Bengaluru service area. Place a local pin."
@@ -699,14 +727,19 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             candidates_by_cid[consignment_id] = None
             continue
 
-        if confirmed:
-            # Executive already accepted/corrected this point on the map. No
-            # cache lookup and no Places call - but still reconcile against
-            # the DRS memo for an already-resolved same-place entry (possibly
-            # under a different spelling), so this consignment's saved point
-            # agrees with the rest of the group instead of drifting on its
-            # own. Metadata (locality, area, pincode, place_id, ...) is
-            # intentionally absent and degrades to build_row's defaults.
+        if conflict:
+            confirmed = None
+            geocode_result, error_reason, resolution = None, CONFLICT_MESSAGE, codes.MULTI_CANDIDATE
+            source = cache_id = None
+        elif protected:
+            if (confirmed.latitude, confirmed.longitude) != (protected["latitude"], protected["longitude"]):
+                _audit_pin(consignment_id, drs_id, confirmed, "retained_verified_pin", protected)
+            confirmed = None  # no override metadata, proposed candidates or cache write
+            geocode_result, error_reason, cache_id = protected, None, owner
+            resolution, source = codes.KNOWN_GOOD, _cache_source(outcome)
+            if memo_drs_id:
+                _remember_verified(memo_drs_id, match_info, protected, receiver_address, consignment_id, owner)
+        elif confirmed:
             geocode_result = {
                 "latitude": confirmed.latitude,
                 "longitude": confirmed.longitude,
@@ -724,11 +757,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                 "Using executive-confirmed location for consignment %s (corrected=%s)",
                 consignment_id, confirmed.corrected,
             )
-            # Reconcile with same-place consignments already resolved
-            # earlier in this DRS. A correction outranks even the verified
-            # cache; a plain acceptance defers to any entry at least as
-            # trustworthy, and geocode_result is replaced with that entry's
-            # pin so the saved row agrees with it.
+            # Reuse stronger same-DRS evidence for an unverified address.
             confirmed_source = (
                 drs_memo.SOURCE_EXEC_CORRECTED if confirmed.corrected
                 else drs_memo.SOURCE_EXEC_ACCEPTED
@@ -747,6 +776,9 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             # building joins its cache entry (save_to_cache, B12).
             confirmed_names = address_match_names(_components_of(receiver), receiver_address)
             confirmed_landmark = _landmark_of(_components_of(receiver))
+            # An authenticated admin can supersede even a verified memo.
+            if source == codes.SOURCE_ADMIN:
+                memo_source = drs_memo.SOURCE_GLOBAL_CACHE
             if memo_drs_id:
                 geocode_result, _memo_entry_id = _safe(
                     drs_memo.reconcile, memo_drs_id, match_info, geocode_result,
@@ -755,7 +787,13 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                     consignment_id=consignment_id,
                 ) or (geocode_result, None)
                 if geocode_result is not accepted_pin:
-                    # Reconcile swapped in a stronger (executive) memo pin.
+                    # A verified memo may own a different spelling. Do not
+                    # attribute its pin or teach it as an executive move.
+                    if confirmed.corrected:
+                        _audit_pin(consignment_id, drs_id, confirmed, "retained_memo_pin", geocode_result)
+                        confirmed = None
+                        confirmed_source = "drs_memo"
+                        source = codes.SOURCE_MEMO
                     resolution = codes.KNOWN_GOOD
                     if source in _AUTOMATED_SOURCES:
                         # The saved pin is now the memo's, not the one the
@@ -821,7 +859,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             else:
                 drs_metrics["cacheErrors"] += 1
 
-            if cache_outcome not in ("exact_hit", "fuzzy_hit", "drs_hit"):
+            if cache_outcome not in ("exact_hit", "fuzzy_hit", "drs_hit", "conflict"):
                 drs_metrics["apiCalls"] += 1
         # Places Google offered for this pin: from the accepted preview
         # (confirmed, not moved) or from this save's own Places call. Kept
@@ -844,7 +882,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             rows_to_merge.append(_failed_row(
                 drs_no, drs_id, driver_numeric_id, consignment_id,
                 receiver_address, receiver_name, geocode_address_str,
-                codes.message_for(resolution) if use_v2 else geocode_error,
+                codes.message_for(resolution) if use_v2 and resolution != codes.MULTI_CANDIDATE else geocode_error,
                 resolution=resolution,
             ))
             continue

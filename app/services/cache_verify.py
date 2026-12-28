@@ -6,6 +6,8 @@ so spelling variants and same-DRS memo reuse cannot create competing entries.
 """
 
 from datetime import datetime, timedelta, timezone
+import json
+import logging
 import re
 
 from google.cloud import firestore
@@ -490,7 +492,17 @@ def correction_update(latitude, longitude, actor):
     }
 
 
+def is_admin(actor):
+    # The private API gets the Firebase UID from 3PL, never an APK role.
+    if not actor or "/" in actor:
+        return False
+    user = get_fs_client().collection("users").document(actor).get()
+    return user.exists and (user.to_dict() or {}).get("role") == "admin"
+
+
 def correct(consignment_id, latitude, longitude, actor):
+    if not is_admin(actor):
+        raise PermissionError("Only an admin may correct a saved address.")
     cache_id, entry, routing, consignment = _resolve_owner(consignment_id)
     created = False
     owned = None
@@ -520,6 +532,12 @@ def correct(consignment_id, latitude, longitude, actor):
         **({"owned": True} if owned else {}),
     }})
     invalidate_snapshot()
+    logging.getLogger(__name__).info("%s", json.dumps({
+        "event": "admin_pin_correction", "actorId": actor, "consignmentId": consignment_id,
+        "cacheId": cache_id, "time": datetime.now(timezone.utc).isoformat(),
+        "previous": [entry.get("latitude"), entry.get("longitude")] if not created else None,
+        "applied": [latitude, longitude],
+    }))
     return {"id": cache_id, "previous": previous, "visitCount": visits, "verified": True}
 
 
