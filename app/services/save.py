@@ -31,6 +31,7 @@ from app.services.address import (
     normalize_to_single_line,
 )
 from app.services.address_match import consignment_match_info
+from app.services.service_area import local_coordinates, local_pin
 from app.services.geocoding import (
     derive_exception_flag,
     derive_is_commercial,
@@ -205,7 +206,7 @@ def _memo_hit(drs_id, entry_id, entry, reason, address, lookup_address, consignm
             # Places; a parcel that reuses its pin must carry the same warning.
             classification = (codes.MULTI_CANDIDATE, codes.SOURCE_MEMO)
             if doubt.get("candidates"):
-                result["candidates"] = doubt["candidates"]
+                result["candidates"] = _clean_candidates(doubt["candidates"])
         else:
             classification = (_pincode_resolution(result, codes.CONFIDENT), codes.SOURCE_MEMO)
     logger.info("DRS memo hit (%s, source=%s)", reason, entry.get("source"))
@@ -298,6 +299,10 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
         cached = None
         cache_outcome = "cache_error"
         cache_id = None
+
+    # A previously verified result may predate the service-area guard.
+    if cached and not local_pin(cached):
+        cached, cache_outcome, cache_id = None, "miss", None
 
     if cached:
         logger.info("Geocode cache hit")
@@ -559,7 +564,7 @@ def _clean_candidates(candidates):
         if not isinstance(c, dict):
             continue
         lat, lng = c.get("latitude"), c.get("longitude")
-        if not isinstance(lat, (int, float)) or not isinstance(lng, (int, float)):
+        if not local_coordinates(lat, lng):
             continue
         item = {"latitude": float(lat), "longitude": float(lng),
                 "in_pincode": bool(c.get("in_pincode"))}
@@ -680,6 +685,19 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             continue
 
         confirmed = (confirmed_locations or {}).get(consignment_id)
+
+        if confirmed and not local_coordinates(confirmed.latitude, confirmed.longitude):
+            # Older clients can submit stale previews. Reject before teaching
+            # either cache and use the existing manual-pin recovery flow.
+            reason = "Pin outside the Bengaluru service area. Place a local pin."
+            failures.append({"consignmentId": consignment_id, "reason": reason})
+            rows_to_merge.append(_failed_row(
+                drs_no, drs_id, driver_numeric_id, consignment_id,
+                receiver_address, receiver_name, geocode_address_str, reason,
+                resolution=codes.ZERO_RESULTS,
+            ))
+            candidates_by_cid[consignment_id] = None
+            continue
 
         if confirmed:
             # Executive already accepted/corrected this point on the map. No
