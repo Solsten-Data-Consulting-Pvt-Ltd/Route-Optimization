@@ -117,6 +117,15 @@ source stays `places_retry` ("from Google"); no new status or badge.
 Why: SMG9041167 (dev, 19 Nov) - handwritten "Mana Karmel" read as "Manu
 Kurmel"; Places returned "Carmelaram, Hadosiddapura" ~700 m away as CONFIDENT.
 
+#### Nearby verified pins for an exact address
+
+For an exact building-level address or a saved spelling, preview and save
+can reuse a verified pin when all matching pins are within 2 metres of one
+another. Conflicting gates, units or building numbers still require review.
+The lookup prefers the canonical spelling, then the lowest document ID.
+It leaves the saved coordinates intact. Fuzzy and name matches do not use
+this tolerance.
+
 #### Cache: same words in another order
 
 After an exact miss, a label with the same words as a verified entry's spelling
