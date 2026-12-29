@@ -82,6 +82,7 @@ from app.config import (
 )
 from app.db.clients import get_fs_client
 from app.db.firestore import ROUTING_COLLECTION
+from app.services.address import extract_pincode
 from app.services.address_match import (
     ORG_UNIT_WORDS, building_name_conflict, conflicting_site, door_numbers, is_precise, loose_key,
     same_business, site_details,
@@ -387,7 +388,7 @@ def _verified_entries():
 def search_verified_entries(query):
     """Manual lookup only. Never geocode a miss or change automatic matching."""
     terms = re.findall(r"\w+", normalize_address(query))
-    requested_pin = PINCODE_RE.search(query)
+    requested_pin = extract_pincode(query)
     if not requested_pin and sum(map(len, terms)) < 3:
         return
     for _, entry in _verified_entries():
@@ -395,9 +396,8 @@ def search_verified_entries(query):
             continue
         address = entry.get("address_raw") or entry.get("address_normalized") or ""
         formatted = entry.get("formatted_address") or ""
-        pin = PINCODE_RE.search(f"{entry.get('pincode') or ''} {formatted} {address}")
-        pincode = pin.group() if pin else None
-        if requested_pin and requested_pin.group() != pincode:
+        pincode = extract_pincode(entry.get("pincode"), formatted, address)
+        if requested_pin and requested_pin != pincode:
             continue
         # Normalized keys omit pincodes and may use a different spelling.
         text = f"{entry.get('address_normalized') or ''} {address} {formatted}".casefold()
@@ -724,7 +724,8 @@ def _label_evidence_pincodes(data: dict) -> set:
     pins = {str(pin) for pin in (data.get("label_pincodes") or []) if pin}
     if data.get("verified") is True:
         for field in ("address_raw", "formatted_address"):
-            pins.update(PINCODE_RE.findall(str(data.get(field) or "")))
+            if pin := extract_pincode(data.get(field)):
+                pins.add(pin)
         if data.get("pincode"):
             pins.add(str(data["pincode"]))
     return pins
@@ -735,8 +736,7 @@ def _result_from_cache(data: dict, address: str, *, outcome=None, normalized=Non
     result["types"] = result.get("types") or []
     result["partial_match"] = bool(result.get("partial_match"))
 
-    requested_pin_match = PINCODE_RE.search(address or "")
-    requested_pin = requested_pin_match.group(0) if requested_pin_match else None
+    requested_pin = extract_pincode(address)
     cached_pin = result.get("pincode")
     label_pincodes = _label_evidence_pincodes(data)
     lookup_key = normalized or data.get("address_normalized") or ""
@@ -825,8 +825,7 @@ def get_cached_geocode_with_outcome(
             hit = _fuzzy_lookup(normalized, strict=strict)
         outcome = "fuzzy_hit"
     if not hit and name_match:
-        pin_match = PINCODE_RE.search(address or "") or PINCODE_RE.search(key_str or "")
-        hit = _name_lookup(match_names, pin_match.group(0) if pin_match else None, landmark, normalized, strict=strict)
+        hit = _name_lookup(match_names, extract_pincode(address, key_str), landmark, normalized, strict=strict)
         by_name = bool(hit)
         if hit:
             logger.info("Name cache hit")
@@ -897,7 +896,8 @@ def _label_pincodes(address: str, result: dict) -> list[str]:
     receiver's typed label. Keep both, but never invent a label pincode from
     normalization (which intentionally removes it).
     """
-    values = set(PINCODE_RE.findall(address or ""))
+    pin = extract_pincode(address)
+    values = {pin} if pin else set()
     if result and result.get("pincode"):
         values.add(str(result["pincode"]))
     return sorted(values)
@@ -1079,12 +1079,11 @@ def save_to_cache(
     # A new spelling of a verified building ("INWARD DEPT, Ujjivan ..." next to
     # "Operations Department, Ujjivan ..."): add it as a variant of that entry.
     # The entry's pin and Google details are left as they are.
-    pin_match = PINCODE_RE.search(address or "") or PINCODE_RE.search(key_str or "")
     # The correction API needs a distinct owner and undo snapshot. Only
     # explicit Address Review choices may link it to a nearby verified pin.
     same_building = source != "verified" and _same_building_nearby(
         match_names, landmark, geocode_result,
-        pin_match.group(0) if pin_match else None, normalized, label=key_str,
+        extract_pincode(address, key_str), normalized, label=key_str,
     )
     if same_building:
         building_id, building_data = same_building

@@ -32,6 +32,7 @@ from app.services.address_match import (
     name_words_in_text,
 )
 from app.services.tsp import haversine_distance
+from app.services.service_area import local_coordinates
 
 PENDING = {"Pending", "In_Transit", "Out_For_Delivery"}
 MAX_REVIEW_SPREAD_KM = 0.3
@@ -55,11 +56,7 @@ class StaleGrouping(Exception):
 
 def _point(row):
     lat, lon = row.get("latitude"), row.get("longitude")
-    if (
-        not isinstance(lat, (int, float)) or not isinstance(lon, (int, float))
-        or not math.isfinite(lat) or not math.isfinite(lon)
-        or abs(lat) > 90 or abs(lon) > 180 or (lat, lon) == (0, 0)
-    ):
+    if not local_coordinates(lat, lon):
         return None
     return lat, lon
 
@@ -475,6 +472,8 @@ def _automatic_pin(stops, cache):
 
 
 def _write_group(tx, refs, stops, point, *, split_id=None, separate=False):
+    if not point or not local_coordinates(*point):
+        raise StaleGrouping("Choose a destination inside the Bengaluru service area.")
     old_ids = {s.group["id"] for s in stops if s.group}
     group_id = split_id or (next(iter(old_ids)) if len(old_ids) == 1 else _key(sorted(s.id for s in stops)))
     for stop in stops:

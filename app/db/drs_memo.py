@@ -34,6 +34,7 @@ from app.config import DRS_MEMO_COLLECTION, DRS_MEMO_TTL_DAYS
 from app.db.clients import get_fs_client
 from app.db.geocache import CACHED_RESULT_FIELDS, _result_from_cache
 from app.services.address_match import drs_match
+from app.services.geocoding import is_coarse_level
 from app.services.service_area import local_pin
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,13 @@ def load_entries(drs_id) -> dict:
     return (snap.to_dict() or {}).get("entries") or {}
 
 
+def _usable_entry(entry):
+    # An old automatic Places result may predate the city-centre guard.
+    return local_pin(entry) and not (
+        entry.get("source") in (SOURCE_API, SOURCE_EXEC_ACCEPTED) and is_coarse_level(entry)
+    )
+
+
 def find_match(entries: dict, info: dict, sources=None) -> Optional[Tuple[str, dict, str]]:
     """Best (entry_id, entry, reason) for `info`, or None.
 
@@ -86,7 +94,7 @@ def find_match(entries: dict, info: dict, sources=None) -> Optional[Tuple[str, d
         source = entry.get("source")
         if sources and source not in sources:
             continue
-        if not local_pin(entry):
+        if not _usable_entry(entry):
             continue
         reason = drs_match(info, entry.get("match") or {})
         if not reason:
@@ -132,7 +140,7 @@ def remember(drs_id, info: dict, result: dict, source: str, *,
     if entries is None:
         entries = load_entries(drs_id)
     existing = entries.get(entry_id)
-    if local_pin(existing) and _SOURCE_PRIORITY.get(existing.get("source"), 0) > _SOURCE_PRIORITY.get(source, 0):
+    if _usable_entry(existing) and _SOURCE_PRIORITY.get(existing.get("source"), 0) > _SOURCE_PRIORITY.get(source, 0):
         link(drs_id, entry_id, lookup_address=lookup_address,
              consignment_id=consignment_id, cache_id=cache_id)
         return entry_id

@@ -43,7 +43,7 @@ from app.config import (
     DRS_MEMO_MIN_CONTAINED_TOKENS,
     DRS_MEMO_PHONE_MIN_TEXT_SIMILARITY,
 )
-from app.services.address import normalize_to_single_line
+from app.services.address import extract_pincode, normalize_to_single_line
 
 PINCODE_RE = re.compile(r"\b\d{6}\b")
 # Indian mobile, optionally prefixed with +91 / 91. Only STRIPPED from the
@@ -263,14 +263,6 @@ def clean_phone(value) -> Optional[str]:
     return digits if len(digits) == 10 and digits[0] in "6789" else None
 
 
-def extract_pincode(*texts: str) -> Optional[str]:
-    for text in texts:
-        m = PINCODE_RE.search(text or "")
-        if m:
-            return m.group(0)
-    return None
-
-
 def _entry_id(key: str) -> str:
     return hashlib.sha256(f"drs-v1|{key}".encode("utf-8")).hexdigest()[:32]
 
@@ -296,7 +288,7 @@ def consignment_match_info(receiver: dict) -> dict:
     phones = sorted({p for p in map(clean_phone, phone_field) if p})
 
     postal = str(comp.get("postal_code") or "").strip()
-    pincode = postal if PINCODE_RE.fullmatch(postal) else extract_pincode(raw, formatted)
+    pincode = postal if extract_pincode(postal) == postal else extract_pincode(formatted, raw)
 
     extra_numbers = str(comp.get("premise") or "")   # building no.; not the unit
     key = match_key(f"{match_address} {extra_numbers}")

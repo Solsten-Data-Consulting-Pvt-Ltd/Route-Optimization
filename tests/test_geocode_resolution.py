@@ -83,6 +83,33 @@ def _resp(places):
 class PlacesSearchClassifiedTests(unittest.TestCase):
     ADDR = "Asha, 12 Kodathi Main Road, Bengaluru 560035"
 
+    def test_label_pin_wins_over_reference_across_lookup_memo_and_cache(self):
+        from app.services import address, address_match, cache_verify
+        from app.db import geocache
+        label = "Ref 560001, Lotus Heights, Bengaluru 560035"
+        for extract in (address.extract_pincode, address_match.extract_pincode):
+            self.assertEqual(extract(label), "560035")
+            self.assertEqual(extract("Bengaluru560035, 9876543210"), "560035")
+        receiver = {"address": label, "fullAddress": "Ref 560001"}
+        self.assertEqual(address_match.consignment_match_info(receiver)["pincode"], "560035")
+        self.assertEqual(geocache._label_pincodes(label, {}), ["560035"])
+        self.assertEqual(cache_verify._pincodes({"receiverAddress": label}, {}), ["560035"])
+        self.assertTrue(geocache._result_from_cache({"pincode": "560035"}, label)["pincode_match"])
+        results = [place("wrong", *BASE, "560001"), place("correct", *FAR_2KM, "560035")]
+        with patch.object(geocoding.requests, "post", return_value=_resp(results)):
+            result, _, _, code, _ = places_search_classified(label, use_v2=True)
+        self.assertEqual((result["place_id"], code), ("correct", "CONFIDENT"))
+
+    def test_nearby_building_name_beats_first_place_on_first_and_shortened_search(self):
+        results = [dict(place("wrong", *BASE, "560035"), displayName={"text": "Other Tower"}),
+                   dict(place("right", *NEAR_250M, "560035"), displayName={"text": "Lotus Heights"})]
+        for initial in ([], [_resp([])]):
+            with patch.object(geocoding.requests, "post", side_effect=initial + [_resp(results)]):
+                result, _, _, code, _ = places_search_classified(
+                    "Lotus Heights, Bengaluru 560035", use_v2=True,
+                    match_names=["Lotus Heights"], retry_address="Lotus Heights 560035")
+            self.assertEqual((result["place_id"], code), ("right", "CONFIDENT"))
+
     def test_distant_first_match_is_never_picked_or_offered(self):
         places = [place("far", 28.7168636, 77.4654693, "201206"),
                   place("local", *BASE, "560002")]
@@ -159,6 +186,18 @@ class CoarseResultTests(unittest.TestCase):
 
     PIN_ONLY = "Karnataka 560035, India"
 
+    def test_legacy_automatic_city_centre_cannot_replace_a_new_geocode(self):
+        from app.db import drs_memo
+        from app.services.address_match import consignment_match_info
+
+        match = consignment_match_info({"address": "12 Lotus Heights, Kodathi Main Road, Bengaluru 560035"})
+        entry = dict(match=match, latitude=12.97, longitude=77.59,
+                     types=["locality", "political"], source=drs_memo.SOURCE_API)
+        self.assertIsNone(drs_memo.find_match({"old": entry}, match))
+        # Explicitly corrected positions are authoritative even with old Places metadata.
+        entry["source"] = drs_memo.SOURCE_EXEC_CORRECTED
+        self.assertIsNotNone(drs_memo.find_match({"old": entry}, match))
+
     @staticmethod
     def typed(types, pid="a", pincode="560035"):
         p = place(pid, *BASE, pincode)
@@ -192,12 +231,32 @@ class CoarseResultTests(unittest.TestCase):
             out = places_search_classified("Bengaluru, Karnataka 560035", use_v2=True)
         self.assertEqual((out[0], out[3]), (None, "ZERO_RESULTS"))
 
-    def test_flag_off_keeps_todays_pin(self):
+    def test_flag_off_also_rejects_pincode_centres(self):
+        for flag in (True, False):
+            self.assertEqual(classify_places([self.typed(["postal_code"])], "560035", flag),
+                             (None, "ZERO_RESULTS"))
         with patch.object(geocoding.requests, "post",
                           return_value=_resp([self.typed(["postal_code"])])):
             out = places_search_classified(self.PIN_ONLY, use_v2=False)
-        self.assertEqual(out[0]["place_id"], "a")
-        self.assertEqual(out[3], "CONFIDENT")
+        self.assertEqual((out[0], out[3]), (None, "ZERO_RESULTS"))
+
+    def test_unmatched_list_cannot_offer_or_route_a_city_centre(self):
+        centre = self.typed(["locality", "political"], "centre")
+        unrelated = dict(place("other", *FAR_2KM, "560035"), types=["premise"])
+        for places in ([centre, unrelated], [unrelated, centre]):
+            with patch.object(geocoding.requests, "post", return_value=_resp(places)):
+                result, _, _, code, _ = places_search_classified(
+                    "Lotus Heights 560035", use_v2=True, match_names=["Lotus Heights"])
+            self.assertEqual((result, code), (None, "ZERO_RESULTS"))
+
+    def test_real_named_place_survives_city_centre_filter(self):
+        centre = self.typed(["postal_code"], "centre")
+        named = dict(self.typed(["premise"], "right"), displayName={"text": "Lotus Heights"})
+        with patch.object(geocoding.requests, "post", return_value=_resp([centre, named])):
+            result, _, _, code, _ = places_search_classified(
+                "Lotus Heights 560035", use_v2=True, match_names=["Lotus Heights"])
+        self.assertEqual((result["place_id"], code), ("right", "CONFIDENT"))
+        self.assertEqual([c["place_id"] for c in result["candidates"]], ["right"])
 
     def test_road_or_neighbourhood_result_still_gets_a_pin(self):
         for types in (["route"], ["neighborhood", "political"]):

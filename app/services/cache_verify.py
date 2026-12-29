@@ -8,7 +8,6 @@ so spelling variants and same-DRS memo reuse cannot create competing entries.
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-import re
 
 from google.cloud import firestore
 
@@ -40,14 +39,12 @@ from app.db.geocache import (
     normalize_address,
     save_to_cache,
 )
+from app.services.address import extract_pincode
 from app.services.address_match import (
     conflicting_site,
     building_name_conflict, consignment_match_info, is_precise, loose_key, match_key,
 )
 from app.services.geocode_codes import SOURCE_CACHE_FUZZY
-
-
-PINCODE_RE = re.compile(r"\b\d{6}\b")
 
 
 def _routing(consignment_id):
@@ -336,8 +333,8 @@ def _pincodes(routing, consignment):
     values = set()
     for value in (routing.get("pincode"), (consignment.get("receiver") or {}).get("address"),
                   routing.get("receiverAddress")):
-        if value:
-            values.update(PINCODE_RE.findall(str(value)))
+        if pin := extract_pincode(value):
+            values.add(pin)
     return sorted(values)
 
 
