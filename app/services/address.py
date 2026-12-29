@@ -48,12 +48,20 @@ def clean_address_for_geocoding(text: str) -> str:
     return text
 
 
-def extract_pincode(address: str):
-    """Extract 6-digit pincode from address."""
-    if not address:
-        return None
-    match = re.search(r"\b\d{6}\b", address)
-    return match.group(0) if match else None
+_LABEL_PIN = re.compile(r"(?<![0-9])[1-9][0-9]{5}(?![0-9])")
+
+
+def extract_pincode(*texts: str):
+    """Use the last PIN in the first usable field, as in 3PL addressStatus.
+
+    A reference can precede the address. Never take part of a phone number.
+    Keep cache-key normalization separate so existing keys remain stable.
+    """
+    for text in texts:
+        matches = _LABEL_PIN.findall(str(text or ""))
+        if matches:
+            return matches[-1]
+    return None
 
 
 def build_geocode_address(receiver_name: str, receiver_address: str) -> str:

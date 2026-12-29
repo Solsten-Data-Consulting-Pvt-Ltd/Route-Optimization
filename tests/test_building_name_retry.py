@@ -70,6 +70,23 @@ class BuildingName(unittest.TestCase):
 
 
 class BuildingRetry(unittest.TestCase):
+    def test_distant_namesakes_remain_reviewable_in_either_order(self):
+        second = dict(MANA, id="second", location={"latitude": 12.914, "longitude": 77.70577})
+        for matches in ([MANA, second], [second, MANA]):
+            (result, _, _, code, source), _ = run([AREA], [OTHER, *matches])
+            self.assertEqual((code, source), ("MULTI_CANDIDATE", "places_retry"))
+            self.assertEqual({c["place_id"] for c in result["candidates"]}, {"mana", "second"})
+            self.assertEqual(result["place_id"], "mana")
+
+    def test_nearby_duplicate_building_listings_remain_confident(self):
+        second = dict(MANA, id="second", location={"latitude": 12.896, "longitude": 77.70577})
+        (result, _, _, code, _), _ = run([AREA], [MANA, second])
+        self.assertEqual(code, "CONFIDENT")
+
+    def test_coarse_first_result_can_still_be_resolved_by_building_name(self):
+        (result, _, _, code, _), _ = run([dict(AREA, types=["postal_code"])], [MANA])
+        self.assertEqual((result["place_id"], code), ("mana", "CONFIDENT"))
+
     def test_area_answer_is_replaced_by_the_named_building(self):
         (result, _r, _c, resolution, source), calls = run([AREA], [OTHER, MANA])
         self.assertEqual(calls[1], "Manu Kurmel, Hadosiddapura, 560035")

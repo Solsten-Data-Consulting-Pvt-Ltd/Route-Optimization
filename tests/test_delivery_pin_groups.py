@@ -33,6 +33,43 @@ def stop(seq, point, address=SHAHI, status="In_Transit", entrance="", actor=None
 
 
 class DeliveryPinGroupTest(unittest.TestCase):
+    def test_old_verified_pin_outside_bengaluru_cannot_replace_local_parcels(self):
+        stops = [stop(1, PIN_3), stop(2, PIN_13)]
+        far = (28.7168636, 77.4654693)
+        entry = dict(verified=True, latitude=far[0], longitude=far[1],
+                     address_raw=SHAHI, address_normalized=grouping.normalize_address(SHAHI))
+        self.assertIsNone(grouping._automatic_pin(stops, {"old": entry}))
+        tx = Mock()
+        with self.assertRaises(grouping.StaleGrouping):
+            grouping._write_group(tx, {"1": "r1", "2": "r2"}, stops, far)
+        tx.update.assert_not_called()
+        row = stops[0].routing
+        row["deliveryPinGroup"] = dict(id="g", drsId="DRS1", baseAddress=SHAHI,
+                                       baseLatitude=PIN_3[0], baseLongitude=PIN_3[1],
+                                       latitude=far[0], longitude=far[1])
+        self.assertIsNone(grouping.routing_group(row))
+
+    def test_solver_never_receives_a_distant_pending_stop(self):
+        rows = [SimpleNamespace(consignmentId=str(i), latitude=lat, longitude=lon,
+                                geohash_exact_loc="g", status="In_Transit")
+                for i, (lat, lon) in enumerate((PIN_3, (28.71, 77.46)))]
+        with patch.object(sorting, "solve_route_order") as solver:
+            with self.assertRaises(sorting.StaleOptimization):
+                sorting.compute_groups_and_sequence(rows, "D", {})
+            solver.assert_not_called()
+
+    def test_editor_rejects_distant_drop_before_writing(self):
+        members = [stop(1, PIN_3), stop(2, PIN_13)]
+        client = Mock()
+        with (patch.object(grouping, "get_fs_client", return_value=client),
+              patch.object(grouping.firestore, "transactional", side_effect=lambda fn: fn),
+              patch.object(grouping, "_sheet", return_value=("sheet", {})),
+              patch.object(grouping, "_load", return_value=({"1": "r1", "2": "r2"}, {}, {}, [members]))):
+            with self.assertRaises(grouping.StaleGrouping):
+                grouping.edit_delivery_pin_group("DRS1", grouping._review(members)["id"],
+                                                 location={"latitude": 28.71, "longitude": 77.46})
+        client.transaction.return_value.update.assert_not_called()
+
     def test_list_endpoint_uses_current_eligible_rows_and_rechecks_delivery_before_save(self):
         from app.routers.sorting import list_visits, change_visit
         from app.schemas import DeliveryPinGroupRequest, ChangeDeliveryVisitRequest
@@ -158,10 +195,13 @@ class DeliveryPinGroupTest(unittest.TestCase):
             self.assertEqual(grouping.search_verified_pins("unknown address"), [])
 
     def test_address_search_limits_broad_results(self):
-        rows = [(str(i), dict(verified=True, address_raw=f"Lake {i}", latitude=12, longitude=70+i))
+        rows = [(str(i), dict(verified=True, address_raw=f"Lake {i}", latitude=12.9, longitude=77.5+i/100))
                 for i in range(10)]
+        rows.insert(0, ("old", dict(verified=True, address_raw="Lake", latitude=28.71, longitude=77.46)))
         with patch("app.db.geocache._verified_entries", return_value=rows):
-            self.assertEqual(len(grouping.search_verified_pins("lake")), 6)
+            results = grouping.search_verified_pins("lake")
+            self.assertEqual(len(results), 6)
+            self.assertTrue(all(pin["latitude"] == 12.9 for pin in results))
 
     def test_split_only_moves_the_selected_parcels_and_marks_route_as_outdated(self):
         from app.routers.sorting import split_pin_editor

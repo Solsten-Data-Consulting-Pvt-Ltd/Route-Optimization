@@ -25,6 +25,7 @@ from app.db.firestore import (
 )
 from app.services.tsp import solve_route_order
 from app.services.delivery_pin_groups import prepare_sorting_groups, routing_group
+from app.services.service_area import local_coordinates
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,11 @@ def compute_groups_and_sequence(rows, drs_no, start_meta, use_road=False, stats_
 
     if not usable_pending:
         return []
+
+    # Validate the actual solver input, after any delivery group substitution.
+    # Never compute or persist a partial order for a sheet with a distant pin.
+    if any(not local_coordinates(r.latitude, r.longitude) for r in usable_pending):
+        raise StaleOptimization("A delivery pin is outside the Bengaluru service area.")
 
     start_lat = start_meta.get("latitude") if start_meta else None
     start_lon = start_meta.get("longitude") if start_meta else None

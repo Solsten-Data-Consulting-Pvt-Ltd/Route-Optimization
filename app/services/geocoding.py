@@ -233,25 +233,39 @@ def _name_matches(in_area, match_names):
 
 
 def _best_of_compound(matches):
-    """Highest name score; ties go to the result nearest the group's centre."""
+    """Prefer the highest score, then the nearest to centre, then a stable ID."""
     from app.services.tsp import haversine_distance
 
     lats = [p["location"]["latitude"] for _s, p in matches]
     lons = [p["location"]["longitude"] for _s, p in matches]
     clat, clon = sum(lats) / len(lats), sum(lons) / len(lons)
-    return max(
-        matches,
-        key=lambda m: (m[0], -haversine_distance(
-            clat, clon, m[1]["location"]["latitude"], m[1]["location"]["longitude"])),
-    )[1]
+
+    def rank(match):
+        score, place = match
+        lat, lon = place["location"]["latitude"], place["location"]["longitude"]
+        # Round to a millimetre so floating point noise cannot break a tie.
+        distance = round(haversine_distance(clat, clon, lat, lon), 6)
+        return -score, distance, place.get("id") or "", lat, lon
+
+    return min(matches, key=rank)[1]
+
+
+def _classify_name_matches(matches):
+    """Apply the same compound and ambiguity rules on both Places searches."""
+    if len(matches) == 1:
+        return matches[0][1], CONFIDENT, None, "one"
+    matched_places = [p for _s, p in sorted(matches, key=lambda m: (-m[0], m[1].get("id") or ""))]
+    best = _best_of_compound(matches)
+    if _max_spread_m(matched_places) <= COMPOUND_SPREAD_M:
+        return best, CONFIDENT, None, "compound"
+    return best, MULTI_CANDIDATE, matched_places, "far"
 
 
 def classify_places_ex(places, address_pincode, use_v2, match_names=None):
     """classify_places plus name matching. Returns
     (place, resolution, shown_places, name_state).
 
-    Only the old "several results far apart" case (MULTI_CANDIDATE) looks at
-    names, when `match_names` (names on the label) is given:
+    With label names, prefer a matching building even among nearby results:
       "one"      exactly one result is named like the label -> CONFIDENT
       "compound" several are, all within COMPOUND_SPREAD_M (towers, phases,
                  gates, duplicate listings) -> CONFIDENT, best-named one
@@ -275,32 +289,38 @@ def classify_places_ex(places, address_pincode, use_v2, match_names=None):
     )
     if not in_area:
         return located[0], PINCODE_MISMATCH, None, None
-    if len(in_area) == 1 or _max_spread_m(in_area) <= SAME_PLACE_SPREAD_M:
+    # A centre is only a reference for the building retry. Removing it
+    # must not promote a lone unrelated place to a confident match.
+    precise = [p for p in in_area if not is_coarse_level(p)]
+    if len(precise) < len(in_area):
+        if not precise or (len(precise) == 1 and match_names and not _name_matches(precise, match_names)):
+            centre = next(p for p in in_area if is_coarse_level(p))
+            return centre, ZERO_RESULTS, None, None
+        in_area = precise
+    if len(in_area) == 1:
+        return in_area[0], CONFIDENT, None, None
+    if match_names:
+        matches = _name_matches(in_area, match_names)
+        if matches:
+            return _classify_name_matches(matches)
+    if _max_spread_m(in_area) <= SAME_PLACE_SPREAD_M:
         return in_area[0], CONFIDENT, None, None
     if not match_names:
         return in_area[0], MULTI_CANDIDATE, None, None
-
-    matches = _name_matches(in_area, match_names)
-    if not matches:
-        return in_area[0], MULTI_CANDIDATE, None, "none"
-    if len(matches) == 1:
-        return matches[0][1], CONFIDENT, None, "one"
-    matched_places = [p for _s, p in sorted(matches, key=lambda m: -m[0])]
-    best = _best_of_compound(matches)
-    if _max_spread_m(matched_places) <= COMPOUND_SPREAD_M:
-        return best, CONFIDENT, None, "compound"
-    return best, MULTI_CANDIDATE, matched_places, "far"
+    return in_area[0], MULTI_CANDIDATE, None, "none"
 
 
 def classify_places(places, address_pincode, use_v2):
     """Pick a candidate and classify it. Returns (place, resolution).
 
-    Flag off: today's pick (places[0]) with CONFIDENT / PINCODE_MISMATCH.
+    Flag off: first result, unless it only identifies a city or PIN centre.
     Flag on:  prefer candidates in the address's pincode; several of them more
               than SAME_PLACE_SPREAD_M apart -> MULTI_CANDIDATE (first one kept).
     Name matching (classify_places_ex) is opt-in and not used here.
     """
     place, resolution, _shown, _state = classify_places_ex(places, address_pincode, use_v2)
+    if place and is_coarse_level(place):
+        return None, ZERO_RESULTS
     return place, resolution
 
 
@@ -326,7 +346,8 @@ def _candidate_summaries(places, address_pincode):
     return [
         _candidate_summary(p, address_pincode)
         for p in places[:MAX_STORED_CANDIDATES]
-        if (p.get("location") or {}).get("latitude") is not None
+        if not is_coarse_level(p)
+        and (p.get("location") or {}).get("latitude") is not None
         and (p.get("location") or {}).get("longitude") is not None
     ]
 
@@ -430,14 +451,13 @@ def building_name_similarity(a, b):
                fuzz.ratio(ka.replace(" ", ""), kb.replace(" ", "")))
 
 
-def pick_building_candidate(places, building, address_pincode, near):
-    """The best candidate that is clearly `building`: a building/business (not
+def _building_matches(places, building, address_pincode, near):
+    """Score each candidate that resembles `building`: a building/business (not
     an area), name similarity >= BUILDING_NAME_MIN_SIMILARITY, in the address's
     PIN code when both are known, and within BUILDING_MAX_DISTANCE_M of the
-    first answer `near` (lat, lon). None when no candidate qualifies."""
+    first answer `near` (lat, lon)."""
     from app.services.tsp import haversine_distance
 
-    best, best_score = None, 0
     for place in places or []:
         loc = place.get("location") or {}
         if loc.get("latitude") is None or loc.get("longitude") is None:
@@ -451,32 +471,30 @@ def pick_building_candidate(places, building, address_pincode, near):
                 near[0], near[1], loc["latitude"], loc["longitude"]) * 1000.0 > BUILDING_MAX_DISTANCE_M:
             continue
         score = building_name_similarity(building, (place.get("displayName") or {}).get("text"))
-        if score >= BUILDING_NAME_MIN_SIMILARITY and score > best_score:
-            best, best_score = place, score
-    return best
+        if score >= BUILDING_NAME_MIN_SIMILARITY:
+            yield score, place
 
 
 def _building_retry(result, building_query, address_pincode, max_retries):
-    """Re-resolve an area-level `result` by building name. Returns the new
-    result dict, or None to keep `result`."""
+    """Return (result, resolution) for a building retry, or keep the original."""
     if not building_query or result is None:
         return None
     query, building = building_query
     places, _reason, _code = _search_places(query, max_retries, page_size=PLACES_CANDIDATE_PAGE_SIZE)
     if not places:
         return None
-    place = pick_building_candidate(
+    matches = list(_building_matches(
         places, building, address_pincode or extract_pincode(query),
         (result.get("latitude"), result.get("longitude")),
-    )
-    if place is None:
+    ))
+    if not matches:
         logger.info("Building retry found no clear match")
         return None
-    logger.info("Building retry resolved a more precise place")
+    place, resolution, shown, _ = _classify_name_matches(matches)
     new = _build_result(place, query, address_pincode)
     if "candidates" in result:
-        new["candidates"] = _candidate_summaries(places, address_pincode)
-    return new
+        new["candidates"] = _candidate_summaries(shown or places, address_pincode)
+    return new, resolution
 
 
 def _coarse_failure(address):
@@ -507,33 +525,20 @@ def places_search_classified(address: str, use_v2: bool = False,
     result, error_reason, error_code, resolution = _search_and_classify(
         address, pincode, use_v2, max_retries, match_names=match_names,
     )
-    if result is not None and result.pop("_no_name_match", False):
-        # Several results, none named like the label (a landmark, or random
-        # places around an area name): try the building by name. With no
-        # clear hit the answer stays exactly as before (Several matches).
-        if building_query:
-            try:
-                better = _building_retry(result, building_query, pincode, max_retries)
-            except Exception:
-                logger.warning("Building retry failed")
-                better = None
-            if better is not None:
-                return better, None, None, CONFIDENT, SOURCE_PLACES_RETRY
-        logger.info("No matching place name")
-        return result, None, None, resolution, SOURCE_PLACES
     if result is not None:
-        # Area/road-only answer and the label names a building: try the
-        # building by name (see _building_retry). Never fails the geocode.
-        if use_v2 and building_query and set(result.get("types") or []) and \
-                set(result.get("types") or []) <= AREA_LEVEL_TYPES:
+        # A city centre can anchor a building search but cannot be saved,
+        # even when no candidate matched the name on the label.
+        unmatched = result.pop("_no_name_match", False)
+        if use_v2 and building_query and (unmatched or is_area_level(result)):
             try:
                 better = _building_retry(result, building_query, pincode, max_retries)
             except Exception:
                 logger.warning("Building retry failed")
                 better = None
             if better is not None:
-                return better, None, None, CONFIDENT, SOURCE_PLACES_RETRY
-        if use_v2 and is_coarse_level(result):
+                retry_result, retry_resolution = better
+                return retry_result, None, None, retry_resolution, SOURCE_PLACES_RETRY
+        if is_coarse_level(result):
             return _coarse_failure(address)
         return result, None, None, resolution, SOURCE_PLACES
 
@@ -541,9 +546,11 @@ def places_search_classified(address: str, use_v2: bool = False,
         logger.info("Retrying after zero results")
         r_result, _r_reason, _r_code, r_resolution = _search_and_classify(
             retry_address, pincode or extract_pincode(retry_address), use_v2, max_retries,
+            match_names=match_names,
         )
         if r_result is not None:
-            if use_v2 and is_coarse_level(r_result):
+            r_result.pop("_no_name_match", None)
+            if is_coarse_level(r_result):
                 return _coarse_failure(address)
             return r_result, None, None, r_resolution, SOURCE_PLACES_RETRY
 
