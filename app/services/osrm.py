@@ -79,15 +79,96 @@ def _snaps(items, count):
             else None for w in items]
 
 
+# Only the scan-to-pin check may match a restricted driveway. Avoid a
+# second lookup for well-matched pins and require a close match at both
+# ends before using a private lane as evidence about the delivery.
+_DELIVERY_RECHECK_M = 10
+_DELIVERY_LANE_MAX_SNAP_M = 30
+
+
+def _measurement(route, snaps):
+    return {"distanceMeters": _number(route.get("distance")),
+            "durationSeconds": _number(route.get("duration")),
+            "snapMeters": snaps}
+
+
+def _endpoint_access_only(route):
+    """Allow restricted stretches at departure/arrival, never between public roads."""
+    legs = route.get("legs")
+    if not isinstance(legs, list) or len(legs) != 1 or not isinstance(legs[0], dict):
+        return False
+    steps = legs[0].get("steps")
+    if not isinstance(steps, list) or not steps:
+        return False
+    seen_public = seen_restricted = entering_destination = False
+    for step in steps:
+        if not isinstance(step, dict) or step.get("mode") != "driving":
+            return False
+        intersections = step.get("intersections")
+        if not isinstance(intersections, list) or not intersections:
+            return False
+        for junction in intersections:
+            if not isinstance(junction, dict) or not isinstance(junction.get("classes", []), list):
+                return False
+            if "out" not in junction:  # arrival has no outgoing road
+                continue
+            if "restricted" in junction.get("classes", []):
+                seen_restricted = True
+                entering_destination = seen_public
+            elif entering_destination:
+                return False
+            else:
+                seen_public = True
+    return seen_restricted
+
+
+def _delivery_lane(path, original_snaps, deadline):
+    # Leave time to return the original leg before the router's hard deadline.
+    if deadline is not None:
+        deadline -= 0.5
+        if time.monotonic() >= deadline:
+            return None
+    data = _get(path, {"overview": "false", "steps": "true", "snapping": "any",
+                       "alternatives": "true"}, deadline=deadline)
+    snaps = _snaps(data.get("waypoints"), 2)
+    if None in snaps or max(snaps) > _DELIVERY_LANE_MAX_SNAP_M:
+        return None
+    # At least one pin must land closer and neither may move further away.
+    if snaps == original_snaps or any(new > old for new, old in zip(snaps, original_snaps)):
+        return None
+    routes = data.get("routes")
+    if not isinstance(routes, list):
+        return None
+    candidates = []
+    for route in routes:
+        if isinstance(route, dict) and _endpoint_access_only(route):
+            try:
+                candidates.append(_measurement(route, snaps))
+            except OsrmError:
+                continue
+    return min(candidates, key=lambda leg: leg["distanceMeters"], default=None)
+
+
 def leg(points, deadline):
-    data = _get(f"/route/v1/driving/{_coords(points)}", {"overview": "false", "steps": "false"},
-                deadline=deadline)
+    """Delivery evidence only. Keep the planning matrix on normal car snapping."""
+    path = f"/route/v1/driving/{_coords(points)}"
+    data = _get(path, {"overview": "false", "steps": "false"}, deadline=deadline)
     routes = data.get("routes")
     if not isinstance(routes, list) or not routes or not isinstance(routes[0], dict):
         raise OsrmError("No route")
-    return {"distanceMeters": _number(routes[0].get("distance")),
-            "durationSeconds": _number(routes[0].get("duration")),
-            "snapMeters": _snaps(data.get("waypoints"), 2)}
+    snaps = _snaps(data.get("waypoints"), 2)
+    original = _measurement(routes[0], snaps)
+    if None in snaps or max(snaps) <= _DELIVERY_RECHECK_M:
+        return original
+    try:
+        lane = _delivery_lane(path, snaps, deadline)
+    except OsrmError:
+        # A failed optional lookup must not lose a measured driving leg.
+        return original
+    if lane and (max(snaps) > config.OSRM_MAX_SNAP_M
+                 or lane["distanceMeters"] < original["distanceMeters"]):
+        return lane
+    return original
 
 
 def table(points, *, deadline=None):
