@@ -157,6 +157,59 @@ class VerifiedLockTests(unittest.TestCase):
                 cache_verify.correct("A", *MOVED, uid)
         self.assertEqual(point(self.entry), OLD)
 
+    def test_verified_duplicates_reuse_canonical_pin_on_preview_and_save(self):
+        # A short business label is also stored as an alias of longer spellings.
+        normalized = self.entry["address_normalized"]
+        for i, delta in enumerate((1.8e-15, .0000158, 0, .0000158)):
+            self.cache.docs[f"alias-{i}"] = dict(
+                self.entry, latitude=OLD[0] + delta,
+                address_normalized=f"{normalized} ward {i}",
+                address_normalized_variants=[normalized])
+        before = {k: point(v) for k, v in self.cache.docs.items()}
+        with patch.object(save, "places_search_classified") as places:
+            preview = save.preview_geocode("", ADDRESS)
+            self.assertEqual(preview["resolution"], "KNOWN_GOOD")
+            self.assertEqual(point(preview), OLD)
+            result, rows = self._save({"scan": None, "accepted": submitted(corrected=False)})
+        places.assert_not_called()
+        self.assertEqual(result["saved"], 2)
+        for row in rows:
+            self.assertEqual(row["geocode_source"], "cache_exact")
+            self.assertEqual(point(row), OLD)
+        self.assertEqual(before, {k: point(v) for k, v in self.cache.docs.items()})
+
+    def test_verified_alias_only_choice_is_stable_across_read_order(self):
+        normalized = self.entry["address_normalized"]
+        self.entry.update(address_normalized=normalized + " east",
+                          address_normalized_variants=[normalized])
+        self.cache.docs["alias"] = dict(self.entry, latitude=OLD[0] + .00001)
+        for _ in range(2):
+            self.assertEqual(geocache._verified_exact(normalized)[0], "alias")
+            self.cache.docs = dict(reversed(self.cache.docs.items()))
+
+    def test_nearby_pins_cannot_resolve_weak_or_fuzzy_matches(self):
+        self.cache.docs["other"] = dict(self.entry, latitude=OLD[0] + .00001)
+        with self.assertRaises(geocache.VerifiedPinConflict):
+            geocache._fuzzy_lookup(self.entry["address_normalized"], strict=True)
+        for entry in self.cache.docs.values():
+            entry["address_normalized"] = "sarjapura road bengaluru"
+        with self.assertRaises(geocache.VerifiedPinConflict):
+            geocache._verified_exact("sarjapura road bengaluru")
+
+    def test_verified_pin_tolerance_cannot_chain_across_a_building(self):
+        # Both are 1.2 m from the first pin, but 2.4 m from each other.
+        for sign in (-1, 1):
+            self.cache.docs[str(sign)] = dict(self.entry, latitude=OLD[0] + sign * .000011)
+        with self.assertRaises(geocache.VerifiedPinConflict):
+            geocache._verified_exact(self.entry["address_normalized"])
+
+    def test_nearby_different_gates_still_require_review(self):
+        self.entry["address_raw"] = "Gate 1, " + ADDRESS
+        self.cache.docs["other"] = dict(self.entry, latitude=OLD[0] + .00001,
+                                         address_raw="Gate 2, " + ADDRESS)
+        with self.assertRaises(geocache.VerifiedPinConflict):
+            geocache._verified_exact(self.entry["address_normalized"])
+
     def test_conflicting_verified_alias_stops_for_admin_without_learning(self):
         self.cache.docs["other"] = dict(self.entry, latitude=MOVED[0], longitude=MOVED[1],
             address_normalized="another spelling", address_normalized_variants=[self.entry["address_normalized"]])

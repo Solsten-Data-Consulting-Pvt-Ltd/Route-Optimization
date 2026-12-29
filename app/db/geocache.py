@@ -67,6 +67,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from itertools import combinations
 from typing import Optional, Tuple
 
 from rapidfuzz import fuzz, process, utils
@@ -83,6 +84,7 @@ from app.config import (
 from app.db.clients import get_fs_client
 from app.db.firestore import ROUTING_COLLECTION
 from app.services.address import extract_pincode
+from app.services.service_area import local_pin
 from app.services.address_match import (
     ORG_UNIT_WORDS, building_name_conflict, conflicting_site, door_numbers, is_precise, loose_key,
     same_business, site_details,
@@ -427,10 +429,42 @@ class VerifiedPinConflict(Exception):
         self.points = {(d.get("latitude"), d.get("longitude")): d.get("pincode") for _, d in matches}
 
 
-def _verified_owner(matches):
+VERIFIED_PIN_TOLERANCE_METERS = 2.0
+
+
+def _same_verified_stop(matches, normalized):
+    # Only an exact, building-level spelling can absorb small pin differences.
+    if not normalized or not is_precise(loose_key(match_key(normalized))):
+        return False
+    # An abbreviated alias can hide different gates, units or building numbers.
+    # Unlabelled slash numbers (often fragmented PIDs) are checked against the
+    # incoming label by _conflicts, not compared across historical spellings.
+    gates, units, buildings = set(), set(), set()
+    for _, data in matches:
+        if not local_pin(data):
+            return False
+        for field in ("address_normalized", "address_raw"):
+            details = site_details(data.get(field) or "")
+            for seen, values in zip((gates, units, buildings), details[:3]):
+                if values:
+                    seen.add(values)
+                    if len(seen) > 1:
+                        return False
+    # Check the diameter, not just distances from whichever pin was read first.
+    return all(
+        distance_meters(a["latitude"], a["longitude"], b["latitude"], b["longitude"])
+        <= VERIFIED_PIN_TOLERANCE_METERS
+        for (_, a), (_, b) in combinations(matches, 2)
+    )
+
+
+def _verified_owner(matches, *, exact_address=None):
     points = {(data.get("latitude"), data.get("longitude")) for _, data in matches}
     if len(points) > 1:
-        raise VerifiedPinConflict(matches)
+        if not _same_verified_stop(matches, exact_address):
+            raise VerifiedPinConflict(matches)
+        # Keep a real verified pin. Prefer the canonical spelling, then a stable ID.
+        return min(matches, key=lambda item: (item[1].get("address_normalized") != exact_address, item[0]))
     return next(iter(matches), None)
 
 
@@ -442,7 +476,7 @@ def _verified_exact(normalized):
             data = doc.to_dict() or {}
             if data.get("verified") is True and not _conflicts(normalized, data):
                 owners[doc.id] = data
-    return _verified_owner(list(owners.items()))
+    return _verified_owner(list(owners.items()), exact_address=normalized)
 
 
 def _exact_lookup(normalized: str):
