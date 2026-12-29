@@ -126,6 +126,27 @@ The lookup prefers the canonical spelling, then the lowest document ID.
 It leaves the saved coordinates intact. Fuzzy and name matches do not use
 this tolerance.
 
+#### Block, main and cross numbers must agree
+
+Text similarity ignores which number belongs to what ("10th Main 7th Cross"
+and "7th Main 10th Cross" score 100), so every path that reuses or groups a pin
+also compares the numbered parts of the two labels
+(`address_match.py::conflicting_numbers`): block, main, cross, stage, phase,
+sector and lettered block.
+
+- Both name a part and share no value: not the same place. A letter suffix
+  counts ("32nd" is not "32nd B"); East/West counts only when both say it.
+- Each names a main or cross the other lacks: not the same place.
+- Extra detail on one side only is allowed.
+
+A spelling saved earlier on an entry whose numbers disagree is no longer served
+or followed by corrections and delivery evidence. It is not deleted. Cache
+lookups no longer save new spellings; a similarity match stays a `cache_fuzzy`
+match each time. Save-time grouping (same building, same Google place, same DRS)
+still adds spellings, subject to the same number check. A verified entry's
+Google details are filled when blank but not replaced. Tests:
+`tests/test_address_numbers.py`.
+
 #### Cache: same words in another order
 
 After an exact miss, a label with the same words as a verified entry's spelling

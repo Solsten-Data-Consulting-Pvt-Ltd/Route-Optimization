@@ -241,8 +241,100 @@ def site_details(address):
             frozenset(BUILDING_NUMBER.findall(text)), frozenset(_PLOT.findall(text)))
 
 
-def conflicting_site(left, right):
-    return any(a and b and a != b for a, b in zip(site_details(left), site_details(right)))
+# Numbered streets and areas ("4th Block", "10th Main", "16th A Cross"). A
+# different number is a different place even when the words are the same, which
+# text similarity cannot see: "10th Main 7th Cross" and "7th Main 10th Cross"
+# score 100. (DHRD10292: "3rd Block East, 16th A Main" took a 4th Block pin.)
+_ORDINAL = r"(?:st|nd|rd|th)"
+_PART_SEP = r"[\s\-.'\"\u2018\u2019`]{0,3}"
+_ROMAN = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8, "ix": 9, "x": 10}
+NUMBERED_PART = re.compile(
+    # "Block 4", "Sector 2", "Phase-1". Not "6th Block 80 Feet Road": the
+    # leftmost match ("6th Block") consumes the word first.
+    r"(?<![a-z])(?P<kind_first>block|blk|sector|sec|phase|stage)[\s\-.:#]*(?:no\b\.?[\s\-.:#]*)?"
+    r"(?P<number_last>\d{1,2})(?![\w/])(?!\s*(?:feet|ft)\b)"
+    r"|"
+    # "C Block", "Block C". (I, V and X are read by the branch below.)
+    r"(?<![\w/'\u2019])(?P<lone_before>[a-hj-uwyz])[\s\-'\"]{1,3}(?:block|blk)(?![a-z])"
+    r"|"
+    r"(?<![a-z])(?:block|blk)[\s\-]+(?P<lone_after>[a-z])(?![\w'\u2019])(?![\s.]+(?:[a-z](?![a-z])|end\b))"
+    r"|"
+    # "16th Main", "16th 'A' Main", "34A Cross", "II Stage", "1st and 2nd Cross".
+    r"(?<![\w/])(?:(?P<also>\d{1,3})" + _ORDINAL + r"\s*(?:&|and)\s*)?"
+    r"(?P<number>\d{1,3}|viii|vii|iii|vi|iv|ix|ii|i|v|x)(?![0-9/])"
+    r"(?P<ordinal>\s*" + _ORDINAL + r"(?![a-z]))?"
+    r"(?:" + _PART_SEP + r"(?<![a-z])(?P<letter>[a-z])(?![a-z])['\"\u2019]?)?"
+    + _PART_SEP + r"(?<![a-z0-9'\u2019])(?P<kind>block|blk|main|cross|crs|stage|phase|sector)(?![a-z])"
+    r"(?:[\s\-(]+(?P<side>east|west|north|south)(?![a-z])(?![\s\-]+end\b))?"
+)
+_GLUED_PART = re.compile(r"(\d" + _ORDINAL + r"?)(block|main|cross|stage|phase|sector)")
+_DOOR_LABEL = re.compile(r"(?:(?<![a-z])(?:no|door|flat|plot|house|shop|unit|site|building)\W*|[#\-]\s*)$")
+_KIND_NAMES = {"blk": "block", "crs": "cross", "sec": "sector"}
+
+
+@lru_cache(maxsize=8192)
+def numbered_parts(address):
+    """{kind: {(number, letter, side)}} for the streets and areas a label names."""
+    text = PINCODE_RE.sub(" ", (address or "").lower())
+    text = _GLUED_PART.sub(r"\1 \2", text)
+    parts = {}
+    for found in NUMBERED_PART.finditer(text):
+        kind = found.group("kind_first") or found.group("kind") or "block"
+        kind = _KIND_NAMES.get(kind, kind)
+        letter = side = ""
+        lone = found.group("lone_before") or found.group("lone_after")
+        if lone:
+            # "A Block" of an apartment is not the area's "3rd Block".
+            kind, numbers, letter = "lettered block", [""], lone
+        elif found.group("kind_first"):
+            numbers = [found.group("number_last")]
+        else:
+            number = found.group("number")
+            if number in _ROMAN:
+                # "II Stage" is 2nd Stage; "I Block" and "V Block" are letters.
+                if len(number) == 1 and kind not in ("stage", "phase"):
+                    number, letter = "", number
+                    kind = "lettered block" if kind == "block" else kind
+                else:
+                    number = str(_ROMAN[number])
+            elif not found.group("ordinal") and not found.group("letter"):
+                # "No 12, Main Road" and "123 Main Road" are door numbers.
+                if len(number) > 2 or _DOOR_LABEL.search(text[:found.start("number")]):
+                    continue
+            numbers = [n for n in (found.group("also"), number) if n is not None]
+            letter = letter or found.group("letter") or ""
+            side = found.group("side") or ""
+        for number in numbers:
+            parts.setdefault(kind, set()).add((number.lstrip("0"), letter, side))
+    return {kind: frozenset(values) for kind, values in parts.items()}
+
+
+def _same_part(a, b):
+    # "32nd" and "32nd B" are different roads. East/West only when both say it.
+    return a[:2] == b[:2] and (not a[2] or not b[2] or a[2] == b[2])
+
+
+def conflicting_numbers(left, right):
+    """True when two labels name different numbered streets or areas.
+
+    * Both name a block/main/cross/stage/phase/sector and share no value; or
+    * each names a street the other lacks ("9th Main" vs "33rd Cross").
+    Extra detail on one side only is not a conflict.
+    """
+    a, b = numbered_parts(left), numbered_parts(right)
+    if any(not any(_same_part(x, y) for x in a[kind] for y in b[kind]) for kind in a.keys() & b.keys()):
+        return True
+    streets = {"main", "cross"}
+    return bool(streets & (a.keys() - b.keys()) and streets & (b.keys() - a.keys()))
+
+
+def conflicting_site(left, right, *, numbers=True):
+    """True when the labels cannot be the same delivery point: a different
+    entrance, unit, building or plot number, or (unless numbers=False)
+    different numbered streets."""
+    if any(a and b and a != b for a, b in zip(site_details(left), site_details(right))):
+        return True
+    return numbers and conflicting_numbers(left, right)
 
 
 def business_name(address):

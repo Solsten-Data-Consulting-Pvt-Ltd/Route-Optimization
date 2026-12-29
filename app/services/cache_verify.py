@@ -231,8 +231,9 @@ def _drs_id(routing, consignment):
     ).strip()
 
 
-def _names_other_building(entry, address):
-    """True when a cache entry's own identity names a different building.
+def _names_other_building(entry, address, *, numbers=True):
+    """True when a cache entry's own identity names a different building or,
+    with `numbers`, a different block/main/cross.
 
     A fuzzy hit used to link a consignment to an entry for another building on
     the same road (Purva Skydale -> RBD Still Water) and write its spelling
@@ -242,8 +243,12 @@ def _names_other_building(entry, address):
     own = entry.get("address_normalized") or ""
     if not own or not address:
         return False
-    return conflicting_site(address, own) or conflicting_site(address, entry.get("address_raw")) or building_name_conflict(
-        loose_key(match_key(normalize_address(address))), loose_key(match_key(own)),
+    return (
+        conflicting_site(address, own, numbers=numbers)
+        or conflicting_site(address, entry.get("address_raw"), numbers=numbers)
+        or building_name_conflict(
+            loose_key(match_key(normalize_address(address))), loose_key(match_key(own)),
+        )
     )
 
 
@@ -276,14 +281,16 @@ def _owner_for_records(consignment_id, routing, consignment, *, read_only, owner
         hit = owners.get(cache_id) if owners is not None else get_cache_entry(cache_id)
         hit = hit or find_merged_keeper(cache_id)
         if hit and _names_other_building(hit[1], address):
-            if not read_only:
+            # Ignore the link. Only a different building or site removes the
+            # saved spelling; number mismatches are left for a person to clean.
+            if not read_only and _names_other_building(hit[1], address, numbers=False):
                 _detach_foreign_owner(hit[0], address)
         elif hit:
             return *hit, routing, consignment
 
     hit = find_cache_entry(normalize_address(address))
     if hit and _names_other_building(hit[1], address):
-        if not read_only:
+        if not read_only and _names_other_building(hit[1], address, numbers=False):
             _detach_foreign_owner(hit[0], address)
     elif hit:
         return *hit, routing, consignment
