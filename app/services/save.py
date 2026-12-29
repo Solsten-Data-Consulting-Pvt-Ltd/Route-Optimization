@@ -164,6 +164,8 @@ def _unpack_geocode(res):
 def _unpack_cache_lookup(res):
     """Cache lookup gained an id without breaking test/legacy call sites."""
     result, outcome = res[:2]
+    if outcome == "fuzzy_hit" and result and result.get("pincode_match") is False and result.get("pincode"):
+        return None, "recheck", None
     return result, outcome, (res[2] if len(res) > 2 else None)
 
 
@@ -246,6 +248,16 @@ def _memo_hit(drs_id, entry_id, entry, reason, address, lookup_address, consignm
 CONFLICT_MESSAGE = "Conflicting verified pins. Admin review required."
 
 
+def _conflict_choices(conflict, address):
+    # Never expose stored labels, phone numbers or cache IDs as suggestions.
+    label = extract_pincode(address)
+    return _clean_candidates([
+        {"latitude": lat, "longitude": lon, "pincode": pin,
+         "in_pincode": bool(label and pin == label)}
+        for (lat, lon), pin in conflict.points.items() if local_coordinates(lat, lon)
+    ])
+
+
 def _cache_source(outcome):
     return codes.SOURCE_CACHE_EXACT if outcome == "exact_hit" else codes.SOURCE_CACHE_FUZZY
 
@@ -268,7 +280,7 @@ def _audit_pin(cid, drs_id, confirmed, reason, retained=None):
 
 def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
              consignment_id=None, use_v2=False, retry_address=None, building_query=None,
-             match_names=None, landmark=None, name_match=False):
+             match_names=None, landmark=None, name_match=False, conflict_choices=None):
     """Resolve a pin. Order:
 
       1. verified address (including stored variants)
@@ -312,7 +324,9 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
                 match_names=match_names, landmark=landmark, name_match=name_match,
             )
         )
-    except VerifiedPinConflict:
+    except VerifiedPinConflict as conflict:
+        if conflict_choices is not None:
+            conflict_choices.extend(_conflict_choices(conflict, address) or [])
         return None, CONFLICT_MESSAGE, None, "conflict", (codes.MULTI_CANDIDATE, None)
     except Exception:
         # A transient read failure must not let a stale memo or Places
@@ -337,6 +351,10 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
             cached["_cache_id"] = cache_id
         return cached, None, None, cache_outcome, (codes.KNOWN_GOOD, source)
 
+    # Never recover a rejected verified loan through the same DRS memo,
+    # including the second read after Places returns.
+    if cache_outcome == "recheck":
+        use_memo = False
     # Memo ranking is shared by previews, new saves and reconciliation.
     if use_memo:
         hit = drs_memo.find_match(memo_entries, match_info)
@@ -392,6 +410,7 @@ def _geocode(address, lookup_address=None, drs_id=None, match_info=None,
                 cache_id = _cache_id(save_to_cache(
                     address, geocode_result, lookup_address=lookup_address,
                     match_names=match_names, landmark=landmark,
+                    separate=cache_outcome == "recheck",
                 ))
             except Exception:
                 logger.warning("Geocode cache write failed")
@@ -693,6 +712,8 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
 
         protected = None
         conflict = False
+        conflict_choices = []
+        recheck = False
         if confirmed and confirmed.source == codes.SOURCE_ADMIN:
             # Only the authenticated admin handler supplies this provenance.
             if not confirmed.corrected or not is_admin(confirmed.overriddenBy):
@@ -708,11 +729,26 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                     match_names=address_match_names(_components_of(receiver), receiver_address),
                     landmark=_landmark_of(_components_of(receiver)),
                 ))
-            except VerifiedPinConflict:
+            except VerifiedPinConflict as error:
                 _audit_pin(consignment_id, drs_id, confirmed, "conflicting_verified_addresses")
+                conflict_choices = _conflict_choices(error, geocode_address_str) or []
                 conflict = True
             if protected and not local_pin(protected):
                 protected = None
+            if not protected and not conflict:
+                recheck = outcome == "recheck"
+                if recheck:
+                    memo_drs_id = None
+                # A Places preview already paid for the recheck. Accept that
+                # point with its review status, never as a verified cache hit.
+                places_preview = (
+                    confirmed.source in (codes.SOURCE_PLACES, codes.SOURCE_PLACES_RETRY)
+                    and confirmed.resolution in (codes.CONFIDENT, codes.MULTI_CANDIDATE, codes.PINCODE_MISMATCH)
+                )
+                if not confirmed.corrected and (
+                    confirmed.source == codes.SOURCE_CACHE_FUZZY or (recheck and not places_preview)
+                ):
+                    confirmed = None
 
         if (confirmed and not protected and not conflict
                 and not local_coordinates(confirmed.latitude, confirmed.longitude)):
@@ -828,6 +864,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                     lookup_address=receiver_address or None,
                     source=confirmed_source,
                     match_names=confirmed_names, landmark=confirmed_landmark,
+                    separate=recheck,
                 ))
             if cache_id and memo_drs_id and _memo_entry_id:
                 _safe(drs_memo.link, memo_drs_id, _memo_entry_id, cache_id=cache_id)
@@ -839,6 +876,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                     drs_id=memo_drs_id,
                     match_info=match_info,
                     consignment_id=consignment_id,
+                    conflict_choices=conflict_choices,
                     use_v2=use_v2,
                     retry_address=(
                         build_retry_address(receiver_address, _components_of(receiver))
@@ -858,7 +896,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
                 drs_metrics["fuzzyHits"] += 1
             elif cache_outcome == "drs_hit":
                 drs_metrics["drsHits"] += 1
-            elif cache_outcome == "miss":
+            elif cache_outcome in ("miss", "recheck"):
                 drs_metrics["misses"] += 1
             else:
                 drs_metrics["cacheErrors"] += 1
@@ -874,7 +912,7 @@ def save_consignments_pipeline(consignment_ids, confirmed_locations=None):
             )
         else:
             row_candidates = (geocode_result or {}).get("candidates")
-        candidates_by_cid[consignment_id] = _review_candidates(use_v2, resolution, row_candidates)
+        candidates_by_cid[consignment_id] = conflict_choices or _review_candidates(use_v2, resolution, row_candidates)
 
         geocode_error = error_reason
         geocode_status = codes.status_for(geocode_result, resolution, use_v2)
