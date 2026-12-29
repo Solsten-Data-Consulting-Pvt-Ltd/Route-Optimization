@@ -40,7 +40,7 @@ class ReorderedWordsTests(unittest.TestCase):
     def _lookup(self, address):
         return geocache.get_cached_geocode_with_outcome(address, lookup_address=address, include_cache_id=True)
 
-    def test_reordered_variant_serves_the_verified_pin_and_records_the_spelling(self):
+    def test_reordered_variant_serves_the_verified_pin_without_saving_the_spelling(self):
         self._entry("gate", CANONICAL, VARIANT)
 
         result, outcome, cache_id = self._lookup(LABEL)
@@ -48,7 +48,7 @@ class ReorderedWordsTests(unittest.TestCase):
         self.assertEqual((outcome, cache_id), ("fuzzy_hit", "gate"))
         self.assertEqual((result["latitude"], result["longitude"]), PIN)
         self.assertTrue(result["pincode_match"])
-        self.assertIn(geocache.normalize_address(LABEL), self.col.docs["gate"]["address_normalized_variants"])
+        self.assertNotIn(geocache.normalize_address(LABEL), self.col.docs["gate"]["address_normalized_variants"])
 
     def test_unverified_entry_is_not_served(self):
         self._entry("guess", CANONICAL, VARIANT, verified=False)

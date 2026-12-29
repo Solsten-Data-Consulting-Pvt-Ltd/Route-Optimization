@@ -123,7 +123,7 @@ class LookupWiringTests(unittest.TestCase):
         self.assertEqual(result["latitude"], 12.89225)
         record_variant.assert_not_called()
 
-    def test_existing_fuzzy_hit_still_records_its_variant(self):
+    def test_fuzzy_hit_does_not_save_the_spelling(self):
         collection = mock.MagicMock()
         with mock.patch.object(geocache, "_exact_lookup", return_value=None), \
                 mock.patch.object(geocache, "_fuzzy_lookup", return_value=TOWER_C), \
@@ -132,7 +132,7 @@ class LookupWiringTests(unittest.TestCase):
             geocache.get_cached_geocode_with_outcome(
                 self.ADDRESS, lookup_address=self.ADDRESS, name_match=True,
                 match_names=self.NAMES)
-        record_variant.assert_called_once()
+        record_variant.assert_not_called()
 
 
 if __name__ == "__main__":

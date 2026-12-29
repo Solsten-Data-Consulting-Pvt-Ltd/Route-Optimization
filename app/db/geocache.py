@@ -346,12 +346,17 @@ def _update_payload(payload: dict, existing: Optional[dict]) -> dict:
       lat/lng/formatted_address, and writing its None/""/[] for place_id,
       locality, area, types ... wiped the entry's Google details (B1).
     * Never move a verified pin or rewrite its source, even for a submitted correction.
+    * Only fill the gaps in a verified entry's Google details: they describe the
+      verified pin, not whatever point or text a later save carries.
     `create()` of a new entry keeps the full payload.
     """
     out = {key: value for key, value in payload.items() if not _blank(value)}
     if (existing or {}).get("verified") is True:
         for key in VERIFIED_PIN_FIELDS:
             out.pop(key, None)
+        for key in CACHED_RESULT_FIELDS:
+            if not _blank(existing.get(key)):
+                out.pop(key, None)
     return out
 
 
@@ -842,6 +847,10 @@ def get_cached_geocode_with_outcome(
     try after exact and fuzzy miss: `_name_lookup` on `match_names`. It reports
     as a fuzzy_hit, and its spelling is NOT recorded as a variant of the entry.
     Off by default, so existing callers behave exactly as before.
+
+    A lookup never saves the spelling on the entry it hit. A similarity match is
+    a guess; saving it made every later lookup an "exact" hit that nothing
+    re-checked, and hid that the pin was borrowed from another address.
     """
     key_str = lookup_address if lookup_address else address
     normalized = normalize_address(key_str)
@@ -854,7 +863,6 @@ def get_cached_geocode_with_outcome(
     if hit and _conflicts(normalized, hit[1]):
         hit = None
     outcome = "exact_hit"
-    by_name = False
     if not hit:
         # Reported as a fuzzy hit: the same label-pincode evidence is required,
         # and a correction does not move the served entry's pin.
@@ -868,7 +876,6 @@ def get_cached_geocode_with_outcome(
         outcome = "fuzzy_hit"
     if not hit and name_match:
         hit = _name_lookup(match_names, extract_pincode(address, key_str), landmark, normalized, strict=strict)
-        by_name = bool(hit)
         if hit:
             logger.info("Name cache hit")
     if not hit:
@@ -896,8 +903,6 @@ def get_cached_geocode_with_outcome(
             "hit_count": firestore.Increment(1),
             "last_hit_at": firestore.SERVER_TIMESTAMP,
         })
-        if outcome == "fuzzy_hit" and not by_name and result["pincode_match"]:
-            _record_variant(_collection().document(doc_id), normalized)
     except Exception:
         logger.exception("Geocode cache hit_count update failed")
 
