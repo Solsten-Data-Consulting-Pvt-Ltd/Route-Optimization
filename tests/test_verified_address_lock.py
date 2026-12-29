@@ -27,6 +27,64 @@ def point(data):
 
 
 class VerifiedLockTests(unittest.TestCase):
+    def test_preview_then_accept_rechecks_only_once_and_ignores_stale_memo(self):
+        self.entry.update(pincode="560102", address_raw=ADDRESS)
+        before = self.entry.copy()
+        label = ADDRESS.replace("Sarjapura Road", "Sarjapura Main Road").replace("560102", "560103")
+        match = save.consignment_match_info({"address": label})
+        drs_memo.remember("DRS1", match, self.entry, drs_memo.SOURCE_GLOBAL_CACHE, cache_id="verified")
+        fresh = dict(latitude=MOVED[0], longitude=MOVED[1], pincode="560103", types=["premise"])
+        with patch.object(save, "places_search_classified",
+                          return_value=(fresh, None, None, "CONFIDENT", "places")) as lookup:
+            preview = save.preview_geocode("", label, drs_id="DRS1")
+            self.assertEqual(point(preview), MOVED)
+            _, rows = self._save({"A": submitted(point=point(preview), corrected=False, source=preview["source"],
+                                                  resolution=preview["resolution"], pincode=preview["pincode"])}, label)
+        lookup.assert_called_once()
+        self.assertEqual(point(rows[0]), MOVED)
+        self.assertEqual(self.entry, before)
+        self.assertEqual(point(next(iter(self.memo.docs["DRS1"]["entries"].values()))), OLD)
+
+    def test_matching_fuzzy_owner_remains_protected_from_an_executive_move(self):
+        self.entry.update(pincode="560102", address_raw=ADDRESS)
+        label = ADDRESS.replace("Sarjapura Road", "Sarjapura Main Road")
+        with patch.object(save, "places_search_classified") as lookup:
+            _, rows = self._save({"A": submitted()}, label)
+        lookup.assert_not_called()
+        self.assertEqual(point(rows[0]), OLD)
+        self.assertEqual(rows[0]["geocode_source"], "cache_fuzzy")
+        self.assertEqual(point(self.entry), OLD)
+        self.assertFalse(rows[0]["locationOverridden"])
+
+    def test_conflicting_fuzzy_preview_cannot_teach_or_move_its_verified_owner(self):
+        self.entry.update(pincode="560102", address_raw=ADDRESS, place_id="same-id")
+        before = self.entry.copy()
+        label = ADDRESS.replace("Sarjapura Road", "Sarjapura Main Road").replace("560102", "560103")
+        fresh = dict(latitude=OLD[0] + .0001, longitude=OLD[1], pincode="560103",
+                     types=["premise"], place_id="same-id")
+        with patch.object(save, "places_search_classified",
+                          return_value=(fresh, None, None, "CONFIDENT", "places")) as lookup:
+            _, rows = self._save({"A": submitted(point=OLD, corrected=False, source="cache_fuzzy",
+                                                  resolution="KNOWN_GOOD", pincode="560102")}, label)
+        lookup.assert_called_once()
+        self.assertEqual(point(rows[0]), point(fresh))
+        self.assertEqual(rows[0]["geocode_source"], "places")
+        self.assertEqual(self.entry, before)
+        owner = self.set_routing_cache_metadata.call_args.args[0]["A"]["cache_id"]
+        self.assertNotEqual(owner, "verified")
+        self.assertFalse(self.cache.docs[owner]["verified"])
+
+    def test_fuzzy_conflict_never_falls_back_to_the_old_pin_on_lookup_failure(self):
+        self.entry.update(pincode="560102", address_raw=ADDRESS)
+        label = ADDRESS.replace("Sarjapura Road", "Sarjapura Main Road").replace("560102", "560103")
+        with patch.object(save, "places_search_classified",
+                          return_value=(None, "Offline", "GEOCODING_API_ERROR", "SERVICE_ERROR", None)):
+            result, rows = self._save({"A": None}, label)
+        self.assertEqual(result["failed"], 1)
+        self.assertIsNone(rows[0]["latitude"])
+        self.assertEqual(len(self.cache.docs), 1)
+        self.assertEqual(point(self.entry), OLD)
+
     def setUp(self):
         self.memo = FakeMemoStore()
         self.cache, self.users, self.routing = FakeCollection(), FakeCollection(), FakeCollection()
@@ -149,6 +207,9 @@ class VerifiedLockTests(unittest.TestCase):
             result, rows = self._save({"A": None})
         self.assertEqual(result["failed"], 1)
         self.assertIsNone(rows[0]["latitude"])
+        choices = self.set_routing_candidates.call_args.args[0]["A"]
+        self.assertEqual({point(c) for c in choices}, {OLD, (MOVED[0], OLD[1])})
+        self.assertTrue(all("address_raw" not in c for c in choices))
         places.assert_not_called()
 
     def test_verified_memo_wins_even_if_the_next_label_misses_the_cache(self):

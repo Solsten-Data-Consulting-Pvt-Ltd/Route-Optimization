@@ -19,7 +19,7 @@ from app.config import (
     PLACES_SEARCH_URL,
     SAME_PLACE_SPREAD_M,
 )
-from app.services.address import extract_pincode
+from app.services.address import address_match_names, extract_pincode
 from app.services.service_area import PLACES_RECTANGLE, local_pin
 from app.services.geocode_codes import (
     CONFIDENT,
@@ -131,14 +131,17 @@ def _search_places(address: str, max_retries: int, page_size=None):
 
 
 def _place_pincode(place):
-    return _get_places_component(place.get("addressComponents", []), "postal_code")
+    components = place.get("addressComponents") or []
+    return extract_pincode(_get_places_component(components, "postal_code"),
+                           _get_places_component(components, "postal_code", short_name=True),
+                           place.get("formattedAddress"))
 
 
 def _build_result(place, address, address_pincode):
     location = place.get("location", {})
-    components = place.get("addressComponents", [])
+    components = place.get("addressComponents") or []
 
-    pincode_result = _get_places_component(components, "postal_code")
+    pincode_result = _place_pincode(place)
     locality = _get_places_component(components, "locality")
     area = _get_places_component(components, "sublocality")
     street_number = _get_places_component(components, "street_number")
@@ -261,6 +264,25 @@ def _classify_name_matches(matches):
     return best, MULTI_CANDIDATE, matched_places, "far"
 
 
+def _exact_building(place, names):
+    name = _name_key((place.get("displayName") or {}).get("text"))
+    return bool(name and not is_area_level(place) and any(name == _name_key(n) for n in names or ()))
+
+
+def _without_postal_evidence(places, names, use_v2):
+    # A missing PIN is not a disagreement. Without postal evidence only
+    # a unique building name can identify a destination automatically.
+    options = [p for p in places if not is_coarse_level(p)]
+    exact = [p for p in options if _exact_building(p, names)]
+    if len(exact) == 1:
+        return exact[0], CONFIDENT, None, "one"
+    choices = exact or options
+    if len(choices) > 1 and use_v2:
+        return choices[0], MULTI_CANDIDATE, choices, None
+    # Retain the point only as a reference for a possible building retry.
+    return (choices or places)[0], ZERO_RESULTS, None, "none"
+
+
 def classify_places_ex(places, address_pincode, use_v2, match_names=None):
     """classify_places plus name matching. Returns
     (place, resolution, shown_places, name_state).
@@ -277,18 +299,25 @@ def classify_places_ex(places, address_pincode, use_v2, match_names=None):
     """
     if not places:
         return None, ZERO_RESULTS, None, None
-    if not use_v2:
+    if not use_v2 and _place_pincode(places[0]) and (address_pincode or not match_names):
         return places[0], _legacy_resolution(places[0], address_pincode), None, None
 
     located = [p for p in places if p.get("location")]
     if not located:
         return places[0], ZERO_RESULTS, None, None   # "found but no coordinates"
+    if not address_pincode and (match_names or not any(_place_pincode(p) for p in located)):
+        return _without_postal_evidence(located, match_names, use_v2)
     in_area = (
         [p for p in located if _place_pincode(p) == address_pincode]
         if address_pincode else located
     )
     if not in_area:
+        unknown = [p for p in located if not _place_pincode(p)]
+        if unknown:
+            return _without_postal_evidence(unknown, match_names, use_v2)
         return located[0], PINCODE_MISMATCH, None, None
+    if not use_v2:
+        return in_area[0], CONFIDENT, None, None
     # A centre is only a reference for the building retry. Removing it
     # must not promote a lone unrelated place to a confident match.
     precise = [p for p in in_area if not is_coarse_level(p)]
@@ -319,7 +348,7 @@ def classify_places(places, address_pincode, use_v2):
     Name matching (classify_places_ex) is opt-in and not used here.
     """
     place, resolution, _shown, _state = classify_places_ex(places, address_pincode, use_v2)
-    if place and is_coarse_level(place):
+    if resolution == ZERO_RESULTS or (place and is_coarse_level(place)):
         return None, ZERO_RESULTS
     return place, resolution
 
@@ -467,6 +496,8 @@ def _building_matches(places, building, address_pincode, near):
         pin = _place_pincode(place)
         if address_pincode and pin and pin != address_pincode:
             continue
+        if address_pincode and not pin and not _exact_building(place, [building]):
+            continue
         if near and near[0] is not None and haversine_distance(
                 near[0], near[1], loc["latitude"], loc["longitude"]) * 1000.0 > BUILDING_MAX_DISTANCE_M:
             continue
@@ -483,14 +514,21 @@ def _building_retry(result, building_query, address_pincode, max_retries):
     places, _reason, _code = _search_places(query, max_retries, page_size=PLACES_CANDIDATE_PAGE_SIZE)
     if not places:
         return None
+    address_pincode = address_pincode or extract_pincode(query)
     matches = list(_building_matches(
-        places, building, address_pincode or extract_pincode(query),
+        places, building, address_pincode,
         (result.get("latitude"), result.get("longitude")),
     ))
     if not matches:
         logger.info("Building retry found no clear match")
         return None
-    place, resolution, shown, _ = _classify_name_matches(matches)
+    if not address_pincode or not any(_place_pincode(p) for _, p in matches):
+        place, resolution, shown, _ = _without_postal_evidence([p for _, p in matches], [building], True)
+        if resolution == ZERO_RESULTS:
+            return None
+    else:
+        matches = [(score, p) for score, p in matches if _place_pincode(p)]
+        place, resolution, shown, _ = _classify_name_matches(matches)
     new = _build_result(place, query, address_pincode)
     if "candidates" in result:
         new["candidates"] = _candidate_summaries(shown or places, address_pincode)
@@ -521,6 +559,10 @@ def places_search_classified(address: str, use_v2: bool = False,
                 MISSING_ADDRESS, None)
 
     pincode = extract_pincode(address)
+    if match_names is None:
+        match_names = address_match_names(None, address)
+    if building_query and building_query[1] not in match_names:
+        match_names = [*match_names, building_query[1]]
 
     result, error_reason, error_code, resolution = _search_and_classify(
         address, pincode, use_v2, max_retries, match_names=match_names,
@@ -540,6 +582,8 @@ def places_search_classified(address: str, use_v2: bool = False,
                 return retry_result, None, None, retry_resolution, SOURCE_PLACES_RETRY
         if is_coarse_level(result):
             return _coarse_failure(address)
+        if resolution == ZERO_RESULTS:
+            return None, "No reliable delivery location. Place a pin.", ERR_ADDRESS_NOT_FOUND, ZERO_RESULTS, None
         return result, None, None, resolution, SOURCE_PLACES
 
     if use_v2 and error_code == ERR_ADDRESS_NOT_FOUND and retry_address:
@@ -552,6 +596,8 @@ def places_search_classified(address: str, use_v2: bool = False,
             r_result.pop("_no_name_match", None)
             if is_coarse_level(r_result):
                 return _coarse_failure(address)
+            if r_resolution == ZERO_RESULTS:
+                return None, error_reason, error_code, resolution, None
             return r_result, None, None, r_resolution, SOURCE_PLACES_RETRY
 
     return None, error_reason, error_code, resolution, None

@@ -422,11 +422,15 @@ def invalidate_snapshot():
 class VerifiedPinConflict(Exception):
     """Different verified entrances matched. Do not choose by document order."""
 
+    def __init__(self, matches=()):
+        super().__init__("Verified delivery points need review")
+        self.points = {(d.get("latitude"), d.get("longitude")): d.get("pincode") for _, d in matches}
+
 
 def _verified_owner(matches):
     points = {(data.get("latitude"), data.get("longitude")) for _, data in matches}
     if len(points) > 1:
-        raise VerifiedPinConflict()
+        raise VerifiedPinConflict(matches)
     return next(iter(matches), None)
 
 
@@ -765,6 +769,10 @@ def _linked_verified_owner(normalized, consignment_id, drs_id):
     row = (snap.to_dict() or {}) if snap.exists else {}
     if row.get("drsId") != drs_id or normalize_address(row.get("receiverAddress") or "") != normalized:
         return None
+    # A previously borrowed pin is not an exact owner. Recheck the current
+    # spelling and postal evidence, including on executive edits.
+    if row.get("geocode_source") == "cache_fuzzy" and not row.get("geocode_cache_owned"):
+        return None
     owner = row.get("geocode_cache_id")
     hit = get_cache_entry(owner) or find_merged_keeper(owner)
     if hit and hit[1].get("verified") and not _conflicts(normalized, hit[1]):
@@ -785,7 +793,7 @@ def get_cached_geocode_with_outcome(
     drs_id=None,
     read_only=False,
 ) -> Tuple[Optional[dict], str]:
-    """Return a cached result and its outcome: exact_hit, fuzzy_hit, or miss.
+    """Return a cached result and its outcome: exact_hit, fuzzy_hit, miss or recheck.
 
     Fix 1 — `lookup_address` is the raw receiver address WITHOUT the receiver
     name prefix.  When provided, the cache lookup key is derived from
@@ -838,8 +846,15 @@ def get_cached_geocode_with_outcome(
         hit = get_cache_entry(hit[0])
         if not hit or not hit[1].get("verified"):
             raise VerifiedPinConflict()
+        if _conflicts(normalized, hit[1]) or _doors_conflict(normalized, hit[1].get("address_normalized") or ""):
+            return None, "recheck"
     doc_id, data = hit
     result = _result_from_cache(data, address, outcome=outcome, normalized=normalized)
+    if outcome == "fuzzy_hit" and not result["pincode_match"]:
+        # Legacy verified entries sometimes have no PIN evidence at all.
+        # A known disagreement must never teach the spelling or count a hit.
+        if _label_evidence_pincodes(data):
+            return None, "recheck"
     if read_only:
         return (result, outcome, doc_id) if include_cache_id else (result, outcome)
     try:
@@ -911,6 +926,7 @@ def save_to_cache(
     drs_memo_group: Optional[str] = None,
     match_names=None,
     landmark: Optional[str] = None,
+    separate: bool = False,
 ) -> Optional[str]:
     """Persist a geocode result to the cache.
 
@@ -957,7 +973,9 @@ def save_to_cache(
     group_update = (
         {"drs_memo_groups": firestore.ArrayUnion([drs_memo_group])} if drs_memo_group else {}
     )
-    if drs_memo_group:
+    # A rejected fuzzy match must not rejoin its old owner by a second route
+    # (memo sibling, Google place id or nearby building).
+    if drs_memo_group and not separate:
         # Reuse a sibling entry the DRS memo already tagged with this same
         # group (see drs_memo.py & address_match.py::drs_match - it can
         # match two spellings that don't even look similar as text, e.g. via
@@ -1055,7 +1073,7 @@ def save_to_cache(
     # Places occasionally returns several spellings for exactly the same
     # physical location. Avoid one cache doc per spelling when place-id and
     # coordinates agree; record this spelling as a variant of the owner.
-    same_place = find_cache_entry_by_place_id_near(
+    same_place = not separate and find_cache_entry_by_place_id_near(
         geocode_result.get("place_id"), geocode_result, normalized=normalized,
     )
     if same_place:
@@ -1081,7 +1099,7 @@ def save_to_cache(
     # The entry's pin and Google details are left as they are.
     # The correction API needs a distinct owner and undo snapshot. Only
     # explicit Address Review choices may link it to a nearby verified pin.
-    same_building = source != "verified" and _same_building_nearby(
+    same_building = not separate and source != "verified" and _same_building_nearby(
         match_names, landmark, geocode_result,
         extract_pincode(address, key_str), normalized, label=key_str,
     )

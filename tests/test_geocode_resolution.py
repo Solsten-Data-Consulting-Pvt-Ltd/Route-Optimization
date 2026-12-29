@@ -83,6 +83,49 @@ def _resp(places):
 class PlacesSearchClassifiedTests(unittest.TestCase):
     ADDR = "Asha, 12 Kodathi Main Road, Bengaluru 560035"
 
+    def test_formatted_pin_fills_a_missing_component_for_ranking_storage_and_review(self):
+        bad = dict(place("bad", *BASE), formattedAddress="Bengaluru 560037")
+        good = dict(place("good", *FAR_2KM), formattedAddress="Bengaluru 560035, India")
+        with patch.object(geocoding.requests, "post", return_value=_resp([bad, good])):
+            result, _, _, code, _ = places_search_classified(self.ADDR, use_v2=True)
+        self.assertEqual((result["place_id"], result["pincode"], code), ("good", "560035", "CONFIDENT"))
+        self.assertEqual([c["in_pincode"] for c in result["candidates"]], [False, True])
+        for flag in (True, False):
+            with patch.object(geocoding.requests, "post", return_value=_resp([bad])):
+                result, _, _, code, _ = places_search_classified(self.ADDR, use_v2=flag)
+            self.assertEqual((result["pincode"], result["pincode_match"], code),
+                             ("560037", False, "PINCODE_MISMATCH"))
+
+    def test_no_google_pin_needs_name_evidence_or_review(self):
+        label = "Lotus Heights, Bengaluru 560035"
+        named = dict(place("lotus", *BASE), displayName={"text": "Lotus Heights"})
+        other = dict(place("other", *FAR_2KM), displayName={"text": "Daisy Court"})
+        for choices, expected in (([named], "CONFIDENT"), ([other], "ZERO_RESULTS"),
+                                  ([named, dict(named, id="second", location=other["location"])], "MULTI_CANDIDATE"),
+                                  ([other, dict(other, id="third", location=named["location"])], "MULTI_CANDIDATE")):
+            with patch.object(geocoding.requests, "post", return_value=_resp(choices)):
+                result, _, _, code, _ = places_search_classified(label, use_v2=True)
+            self.assertEqual(code, expected)
+            if code == "ZERO_RESULTS":
+                self.assertIsNone(result)
+            else:
+                self.assertIsNone(result["pincode"])
+                self.assertIsNone(geocoding.derive_exception_flag(result))
+                self.assertEqual(len(result["candidates"]), len(choices))
+
+    def test_unrelated_place_with_only_a_google_pin_does_not_confirm_the_address(self):
+        other = dict(place("other", *BASE, "560035"), displayName={"text": "Daisy Court"})
+        with patch.object(geocoding.requests, "post", return_value=_resp([other])):
+            result, _, _, code, _ = places_search_classified("Lotus Heights, Bengaluru", use_v2=True)
+        self.assertEqual((result, code), (None, "ZERO_RESULTS"))
+
+    def test_weak_result_without_any_pin_cannot_become_confident(self):
+        for flag in (True, False):
+            with patch.object(geocoding.requests, "post", return_value=_resp([place("weak", *BASE)])):
+                result, _, _, code, _ = places_search_classified("12 Main Road", use_v2=flag)
+            self.assertEqual((result, code), (None, "ZERO_RESULTS"))
+
+
     def test_label_pin_wins_over_reference_across_lookup_memo_and_cache(self):
         from app.services import address, address_match, cache_verify
         from app.db import geocache

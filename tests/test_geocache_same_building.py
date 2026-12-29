@@ -84,8 +84,8 @@ class SameBuildingTests(unittest.TestCase):
         self._verified("a", label)
         incoming = label.replace("Road", "Main Road").replace("560095", "560102")
         result, outcome = geocache.get_cached_geocode_with_outcome(incoming)
-        self.assertEqual(outcome, "fuzzy_hit")
-        self.assertFalse(result["pincode_match"])
+        self.assertEqual((result, outcome), (None, "recheck"))
+        self.assertNotIn("hit_count", self.col.docs["a"])
         self.assertNotIn(geocache.normalize_address(incoming), self.col.docs["a"]["address_normalized_variants"])
 
     def test_manual_correction_does_not_auto_link_to_a_nearby_verified_owner(self):
